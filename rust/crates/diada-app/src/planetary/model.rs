@@ -1,4 +1,11 @@
+use super::smirnov::VelocityPlan;
 use std::f64::consts::PI;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Method {
+    Willis,
+    Smirnov,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Layout {
@@ -78,7 +85,10 @@ impl Stage {
                 step,
                 last,
             },
-            planets: 3,
+            planets: match layout {
+                Layout::Simple | Layout::Mixed => 3,
+                Layout::Internal | Layout::External => 2,
+            },
             carrier_input: matches!(layout, Layout::Internal | Layout::External),
             module_mm: 2.0,
             target,
@@ -93,7 +103,17 @@ impl Stage {
         }
     }
 
-    fn span(&self) -> i32 {
+    pub fn wheels(&self) -> impl Iterator<Item = (&'static str, i32)> {
+        let teeth = self.teeth;
+        [teeth.first, teeth.planet]
+            .into_iter()
+            .chain((self.layout != Layout::Simple).then_some(teeth.step))
+            .chain([teeth.last])
+            .zip(["₁", "₂", "₃", "₄"])
+            .map(|(z, index)| (index, z))
+    }
+
+    pub(super) fn span(&self) -> i32 {
         let Teeth { first, planet, .. } = self.teeth;
         if self.layout.first_internal() {
             first - planet
@@ -120,7 +140,7 @@ impl Stage {
         (diff, denom)
     }
 
-    fn ratio(&self) -> Option<f64> {
+    pub(super) fn ratio(&self) -> Option<f64> {
         let (diff, denom) = self.willis();
         (diff != 0).then(|| {
             if self.carrier_input {
@@ -131,7 +151,24 @@ impl Stage {
         })
     }
 
-    pub fn solve(&self) -> Result<Solution, &'static str> {
+    pub fn willis_substitution(&self) -> String {
+        let t = self.teeth;
+        if self.layout == Layout::Simple {
+            format!("1 + {} / {}", t.last, t.first)
+        } else {
+            let sign = if self.layout == Layout::Mixed {
+                "+"
+            } else {
+                "−"
+            };
+            format!(
+                "1 {sign} ({} × {}) / ({} × {})",
+                t.planet, t.last, t.first, t.step
+            )
+        }
+    }
+
+    pub(super) fn validate(&self) -> Result<(), &'static str> {
         let Teeth {
             first,
             planet,
@@ -182,6 +219,12 @@ impl Stage {
                 "Нарушено условие сборки. Блоки сателлитов не входят в оба зацепления при равном угловом шаге.",
             );
         }
+        Ok(())
+    }
+
+    pub fn solve(&self) -> Result<Solution, &'static str> {
+        self.validate()?;
+        let Teeth { first, planet, .. } = self.teeth;
         let ratio = self.ratio().ok_or("Вырожденная схема. При этих зубьях передача движения между колесом 1 и водилом невозможна.")?;
         let (first_speed, carrier) = if self.carrier_input {
             (1.0 / ratio, 1.0)
@@ -199,7 +242,7 @@ impl Stage {
             carrier,
             planet: carrier
                 + sense * f64::from(first) / f64::from(planet) * (first_speed - carrier),
-            center_mm: self.module_mm * f64::from(span) / 2.0,
+            center_mm: self.module_mm * f64::from(self.span()) / 2.0,
         })
     }
 
@@ -273,11 +316,17 @@ impl Stage {
     }
 }
 
-pub(super) fn train_ratio(stages: &[Stage]) -> Option<f64> {
-    stages.iter().try_fold(1.0, |total, stage| {
-        let product = total * stage.solve().ok()?.ratio;
-        (product != 0.0 && product.is_finite()).then_some(product)
-    })
+impl Method {
+    pub(super) fn train_ratio(self, stages: &[Stage]) -> Option<f64> {
+        stages.iter().try_fold(1.0, |total, stage| {
+            let ratio = match self {
+                Self::Willis => stage.solve().ok()?.ratio,
+                Self::Smirnov => VelocityPlan::new(stage).ok()?.ratio(),
+            };
+            let product = total * ratio;
+            (product != 0.0 && product.is_finite()).then_some(product)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -362,7 +411,13 @@ mod tests {
             last: 60,
         };
         assert!(locked.solve().err().unwrap().contains("Вырожденная"));
-        assert!(train_ratio(&[stage, locked]).is_none());
+        for method in [Method::Willis, Method::Smirnov] {
+            assert!(
+                method
+                    .train_ratio(&[stage.clone(), locked.clone()])
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -379,9 +434,9 @@ mod tests {
         let mut found = stage.clone();
         found.teeth = found.synthesize().unwrap();
         assert!(found.error_pct(found.solve().unwrap().ratio) <= 5.0);
-        near(
-            train_ratio(&[Stage::example(Layout::Mixed), stage]).unwrap(),
-            8.0 * -37.7,
-        );
+        let train = [Stage::example(Layout::Mixed), stage];
+        for method in [Method::Willis, Method::Smirnov] {
+            near(method.train_ratio(&train).unwrap(), 8.0 * -37.7);
+        }
     }
 }

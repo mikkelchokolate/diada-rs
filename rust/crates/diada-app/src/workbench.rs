@@ -2671,7 +2671,11 @@ impl eframe::App for Workbench {
         }
         self.selection_dialog(&ctx);
         self.modal(&ctx);
-        if let Some(capture) = self.capture.as_ref().filter(|c| c.view == "planetary") {
+        if let Some(capture) = self
+            .capture
+            .as_ref()
+            .filter(|c| c.view == "planetary" || c.view.starts_with("planetary-smirnov"))
+        {
             // Frame zero captures the settled calculator. Positive frames sample the entrance at 60 Hz.
             let elapsed = if capture.frame == 0 {
                 2.0
@@ -2679,6 +2683,9 @@ impl eframe::App for Workbench {
                 (capture.frame - 1) as f64 / 60.0
             };
             self.gearbox.open(ctx.input(|i| i.time) - elapsed);
+            if capture.view.starts_with("planetary-smirnov") {
+                self.gearbox.select_smirnov_capture(&capture.view);
+            }
         }
         self.gearbox.show(&ctx);
         if let Some(capture) = &mut self.capture {

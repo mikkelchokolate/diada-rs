@@ -178,6 +178,32 @@ fn gearbox_opens_from_toolbar_and_keeps_stages_and_mechanism_on_close() {
 }
 
 #[test]
+fn smirnov_button_draws_the_selected_stage_with_numeric_substitutions() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    ctx.global_style_mut(|s| s.animation_time = 0.0);
+    paint(&ctx, &mut app, vec![]);
+    let mut view = paint(&ctx, &mut app, vec![]);
+    for label in ["Редуктор   »", "Смирнов"] {
+        view = click(&ctx, &mut app, text_center(&view, label));
+    }
+    text_center(&view, "BB'' = 30 × 15,2 / 43,2 ≈ 10,5556 мм");
+    text_center(&view, "= 60 / 10,5556 ≈ 5,6842");
+    view = click(&ctx, &mut app, text_center(&view, "Параметры"));
+    view = click(&ctx, &mut app, text_center(&view, "Водило H"));
+    view = click(&ctx, &mut app, text_center(&view, "Метод Л. П. Смирнова"));
+    text_center(&view, "uH₁ = BB'' / BB'");
+    for label in ["Однорядная", "Двухрядная · два внутренних"] {
+        view = click(&ctx, &mut app, text_center(&view, label));
+    }
+    text_center(&view, "uH₁ = CC' / CC''");
+    text_center(&view, "= 60 / 1,5504 ≈ 38,7");
+    view = click(&ctx, &mut app, text_center(&view, "Виллис"));
+    text_center(&view, "Двухрядная · два внутренних");
+    text_center(&view, "u = 38.7");
+}
+
+#[test]
 fn gearbox_drawer_lurches_right_overshoots_and_stops() {
     let ctx = egui::Context::default();
     let mut app = loaded(&ctx);

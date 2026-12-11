@@ -1,8 +1,9 @@
 mod drawing;
 mod model;
+mod smirnov;
 
 use eframe::egui::{self, Align, Align2, Color32, DragValue, RichText, Stroke, vec2};
-use model::{Layout, Stage, train_ratio};
+use model::{Layout, Method, Stage};
 
 const INK: Color32 = Color32::from_rgb(24, 57, 60);
 const TEAL: Color32 = Color32::from_rgb(0, 105, 110);
@@ -13,6 +14,7 @@ pub struct Gearbox {
     opened_at: Option<f64>,
     stages: Vec<Stage>,
     selected: usize,
+    method: Method,
     rpm: f64,
     second_row: bool,
     running: bool,
@@ -26,6 +28,7 @@ impl Default for Gearbox {
             opened_at: None,
             stages: vec![Stage::example(Layout::Simple)],
             selected: 0,
+            method: Method::Willis,
             rpm: 1500.0,
             second_row: false,
             running: true,
@@ -76,6 +79,19 @@ impl Gearbox {
         self.opened_at = Some(time);
     }
 
+    pub fn select_smirnov_capture(&mut self, view: &str) {
+        let layout = match view {
+            "planetary-smirnov-mixed" => Layout::Mixed,
+            "planetary-smirnov-internal" => Layout::Internal,
+            "planetary-smirnov-external" => Layout::External,
+            _ => Layout::Simple,
+        };
+        if self.stages[self.selected].layout != layout {
+            self.stages[self.selected] = Stage::example(layout);
+        }
+        self.method = Method::Smirnov;
+    }
+
     pub fn is_open(&self) -> bool {
         self.opened_at.is_some()
     }
@@ -101,8 +117,16 @@ impl Gearbox {
     pub fn show(&mut self, ctx: &egui::Context) {
         let Some(start) = self.opened_at else { return };
         let screen = ctx.content_rect();
-        let width = (screen.width() - 24.0).min(940.0);
-        let height = (screen.height() - 28.0).min(730.0);
+        let width = (screen.width() - 24.0).min(if self.method == Method::Smirnov {
+            1150.0
+        } else {
+            940.0
+        });
+        let height = (screen.height() - 28.0).min(if self.method == Method::Smirnov {
+            1010.0
+        } else {
+            730.0
+        });
         let t = if ctx.global_style().animation_time > 0.0 {
             ((ctx.input(|i| i.time) - start) as f32 / 1.25).clamp(0.0, 1.0)
         } else {
@@ -181,11 +205,38 @@ impl Gearbox {
                 ui.separator();
                 self.stage_bar(ui);
                 ui.separator();
+                ui.horizontal(|ui| {
+                    ui.strong("Метод");
+                    ui.selectable_value(&mut self.method, Method::Willis, "Виллис");
+                    ui.selectable_value(&mut self.method, Method::Smirnov, "Смирнов");
+                    if self.method == Method::Smirnov {
+                        ui.separator();
+                        self.choose_layout(ui, 310.0);
+                        ui.menu_button("Параметры", |ui| {
+                            ui.set_min_width(310.0);
+                            self.inputs(ui);
+                        });
+                    }
+                });
                 egui::ScrollArea::vertical()
-                    .id_salt("gear_data")
-                    .max_height(size.y - 100.0)
+                    .id_salt(("gear_data", self.method == Method::Smirnov))
+                    .max_height(size.y - 146.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        if self.method == Method::Smirnov {
+                            let stage = &self.stages[self.selected];
+                            match smirnov::VelocityPlan::new(stage) {
+                                Ok(plan) => {
+                                    let upstream =
+                                        self.method.train_ratio(&self.stages[..self.selected]);
+                                    plan.show(ui, stage, upstream.map(|u| self.rpm / u));
+                                }
+                                Err(error) => {
+                                    ui.colored_label(ERROR, error);
+                                }
+                            }
+                            return;
+                        }
                         let width = ui.available_width();
                         ui.horizontal_top(|ui| {
                             ui.vertical(|ui| {
@@ -198,9 +249,9 @@ impl Gearbox {
                                 self.picture(ui, (height - 358.0).clamp(220.0, 350.0));
                             });
                         });
-                        ui.separator();
-                        self.totals(ui);
                     });
+                ui.separator();
+                self.totals(ui);
             });
         if response.should_close() {
             self.close();
@@ -253,13 +304,12 @@ impl Gearbox {
         });
     }
 
-    fn inputs(&mut self, ui: &mut egui::Ui) {
+    fn choose_layout(&mut self, ui: &mut egui::Ui, width: f32) {
         let stage = &mut self.stages[self.selected];
         let mut layout = stage.layout;
-        ui.strong("Схема ступени");
         egui::ComboBox::from_id_salt("gear_layout")
             .selected_text(layout.name())
-            .width(ui.available_width())
+            .width(width)
             .show_ui(ui, |ui| {
                 for kind in Layout::ALL {
                     ui.selectable_value(&mut layout, kind, kind.name());
@@ -271,6 +321,15 @@ impl Gearbox {
             self.phase = 0.0;
             self.search_result = None;
         }
+    }
+
+    fn inputs(&mut self, ui: &mut egui::Ui) {
+        if self.method == Method::Willis {
+            ui.strong("Схема ступени");
+            self.choose_layout(ui, ui.available_width());
+        }
+        let stage = &mut self.stages[self.selected];
+        let layout = stage.layout;
         let simple = layout == Layout::Simple;
         ui.horizontal(|ui| {
             ui.label("Вход");
@@ -374,6 +433,7 @@ impl Gearbox {
 
     fn picture(&mut self, ui: &mut egui::Ui, height: f32) {
         let stage = &self.stages[self.selected];
+        let upstream = self.method.train_ratio(&self.stages[..self.selected]);
         let solution = stage.solve();
         ui.horizontal(|ui| {
             if stage.layout == Layout::Simple {
@@ -395,7 +455,6 @@ impl Gearbox {
                 }
             });
         });
-        let upstream = train_ratio(&self.stages[..self.selected]);
         if self.running
             && let Ok(s) = &solution
             && let Some(upstream) = upstream
@@ -437,22 +496,13 @@ impl Gearbox {
                 }
                 ui.collapsing("Расчёт по Виллису", |ui| {
                     let t = stage.teeth;
-                    let expression = match stage.layout {
-                        Layout::Simple => format!("1 + {} / {}", t.last, t.first),
-                        layout => {
-                            let sign = if layout == Layout::Mixed { "+" } else { "−" };
-                            format!(
-                                "1 {sign} ({} × {}) / ({} × {})",
-                                t.planet, t.last, t.first, t.step
-                            )
-                        }
-                    };
+                    let expression = stage.willis_substitution();
                     ui.label(format!(
-                        "u₁H = {expression} = {}",
+                        "u₁H = {expression} ≈ {}",
                         number(s.first / s.carrier)
                     ));
                     if stage.carrier_input {
-                        ui.label(format!("uH₁ = 1 / u₁H = {}", number(s.ratio)));
+                        ui.label(format!("uH₁ = 1 / ({expression}) ≈ {}", number(s.ratio)));
                     }
                     if let Some(upstream) = upstream {
                         let input = self.rpm / upstream;
@@ -461,11 +511,10 @@ impl Gearbox {
                         ui.label(format!("Сателлит   {} об/мин", number(s.planet * input)));
                     }
                     let check = if stage.layout == Layout::Simple {
-                        "(z₁ + z₃) / k"
-                    } else if stage.layout == Layout::Mixed {
-                        "|z₁z₃ + z₂z₄| / (k · НОД(z₂, z₃))"
+                        format!("(z₁ + z₃) / k = ({} + {}) / {}", t.first, t.last, stage.planets)
                     } else {
-                        "|z₁z₃ − z₂z₄| / (k · НОД(z₂, z₃))"
+                        let op = if stage.layout == Layout::Mixed { "+" } else { "−" };
+                        format!("|z₁z₃ {op} z₂z₄| / (k · НОД(z₂, z₃)) = |{} × {} {op} {} × {}| / ({} × НОД({}, {}))", t.first,t.step,t.planet,t.last,stage.planets,t.planet,t.step)
                     };
                     ui.label(format!("Сборка   {check} = {}", stage.assembly_index()));
                 });
@@ -487,7 +536,7 @@ impl Gearbox {
                     .suffix(" об/мин"),
             );
             ui.separator();
-            if let Some(ratio) = train_ratio(&self.stages) {
+            if let Some(ratio) = self.method.train_ratio(&self.stages) {
                 ui.strong(format!("uΣ = {}", number(ratio)));
                 ui.label(format!("Выход  {} об/мин", number(self.rpm / ratio)));
             } else {
