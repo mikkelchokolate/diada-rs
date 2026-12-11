@@ -70,6 +70,7 @@ pub struct Workbench {
     receiver: Option<mpsc::Receiver<SeriesResult>>,
     current: usize,
     playing: bool,
+    playback_lit: bool,
     fps: f32,
     tick: Instant,
     oscillation: bool,
@@ -192,6 +193,7 @@ impl Workbench {
             receiver: None,
             current: 0,
             playing: false,
+            playback_lit: false,
             fps: 12.0,
             tick: Instant::now(),
             oscillation: false,
@@ -1155,6 +1157,13 @@ impl Workbench {
                             view.fixed_bounds = view.fit_bounds;
                         }
                     }
+                    self.playback_lit = self
+                        .capture
+                        .as_ref()
+                        .is_some_and(|c| c.view == "motion-playback");
+                    if self.playback_lit {
+                        self.playing = true;
+                    }
                     self.series = Some(series);
                     self.receiver = None;
                 }
@@ -1826,44 +1835,50 @@ impl Workbench {
                 });
         }
     }
-    fn controls(&mut self, ui: &mut egui::Ui) {
-        let Some(series) = &self.series else {
-            return;
-        };
+    fn controls(&mut self, ui: &mut egui::Ui) -> Option<(egui::Rect, f32)> {
+        let series = self.series.as_ref()?;
         let len = series.frames.len();
         if len == 0 {
-            return;
+            return None;
         }
-        ui.horizontal(|ui| {
-            if ui.button("◀").clicked() {
-                self.current = (self.current + len - 1) % len;
-                self.playing = false;
-            }
-            if ui
-                .button(if self.playing {
+        let button_rect = ui
+            .horizontal(|ui| {
+                if ui.button("◀").clicked() {
+                    self.current = (self.current + len - 1) % len;
+                    self.playing = false;
+                }
+                let label = if self.playing {
                     "Пауза"
                 } else {
                     "Пуск"
-                })
-                .clicked()
-            {
-                self.playing = !self.playing;
-                self.tick = Instant::now();
-            }
-            if ui.button("▶").clicked() {
-                self.current = (self.current + 1) % len;
-                self.playing = false;
-            }
-            ui.add(egui::Slider::new(&mut self.current, 0..=len - 1).show_value(false));
-            ui.label(format!("{} / {}", self.current + 1, len));
-            ui.label("Кадров/с");
-            ui.add(egui::DragValue::new(&mut self.fps).range(1.0..=60.0));
-            ui.small(if series.kind.is_analogs() {
-                "Аналоги"
-            } else {
-                "Заданные производные"
-            });
-        });
+                };
+                let mut button = egui::Button::new(label);
+                if self.playback_lit {
+                    button = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
+                        .fill(Color32::from_rgb(73, 31, 123));
+                }
+                let playback = ui.add(button.min_size(egui::vec2(54.0, 0.0)));
+                if playback.clicked() {
+                    self.playing = !self.playing;
+                    self.playback_lit = true;
+                    self.tick = Instant::now();
+                }
+                if ui.button("▶").clicked() {
+                    self.current = (self.current + 1) % len;
+                    self.playing = false;
+                }
+                ui.add(egui::Slider::new(&mut self.current, 0..=len - 1).show_value(false));
+                ui.label(format!("{} / {}", self.current + 1, len));
+                ui.label("Кадров/с");
+                ui.add(egui::DragValue::new(&mut self.fps).range(1.0..=60.0));
+                ui.small(if series.kind.is_analogs() {
+                    "Аналоги"
+                } else {
+                    "Заданные производные"
+                });
+                playback.rect
+            })
+            .inner;
         let values = if let Some(Ok(frame)) = series.frames.get(self.current) {
             frame
                 .inputs
@@ -1913,6 +1928,25 @@ impl Workbench {
         let text = if values.is_empty() { " " } else { &values };
         ui.add(egui::Label::new(RichText::new(text).small()).truncate())
             .on_hover_text(values);
+        if !self.playback_lit {
+            return None;
+        }
+        let phase = if let Some(crank) = self.fields.iter().find(|field| field.rotational) {
+            let model = match &series.frames[self.current] {
+                Ok(frame) => &frame.mechanism,
+                Err(_) => series.failed_previews.get(self.current)?.as_ref()?,
+            };
+            model
+                .link(crank.link)?
+                .geometry
+                .angle
+                .load_extended()
+                .to_display_f64() as f32
+        } else {
+            std::f32::consts::TAU * self.current as f32 / len as f32
+        };
+        // The mechanism canvas maps positive world Y upwards.
+        Some((button_rect, -phase))
     }
     fn trace_visible(&self) -> bool {
         self.trajectories
@@ -2568,7 +2602,7 @@ impl eframe::App for Workbench {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending = Some(Action::Close);
         }
-        if self.playing {
+        if self.playing && self.capture.is_none() {
             if let Some(series) = &self.series
                 && !series.frames.is_empty()
                 && self.tick.elapsed() >= Duration::from_secs_f32(1.0 / self.fps)
@@ -2582,10 +2616,12 @@ impl eframe::App for Workbench {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.small(&self.notice);
-            self.controls(ui);
-        });
+        let glow = egui::Panel::bottom("status")
+            .show(ui, |ui| {
+                ui.small(&self.notice);
+                self.controls(ui)
+            })
+            .inner;
         self.record_motion_trace();
         if self.structure.is_some() {
             egui::Panel::right("structure_editor")
@@ -2629,6 +2665,9 @@ impl eframe::App for Workbench {
                     crate::plots::show(ui, self.series.as_ref(), &mut self.graph, &mut self.current)
                 }
             });
+        }
+        if let Some((button, angle)) = glow {
+            crate::playback_glow::paint(ui.painter(), button, angle);
         }
         self.selection_dialog(&ctx);
         self.modal(&ctx);

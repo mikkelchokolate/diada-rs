@@ -83,6 +83,65 @@ fn receive(context: &egui::Context, app: &mut Workbench) -> egui::FullOutput {
     paint(context, app, vec![])
 }
 
+#[test]
+fn rainbow_follows_the_drawn_crank_through_pause_scrubbing_and_the_reverse_pass() {
+    let context = egui::Context::default();
+    let mut app = app(&context, FOUR_BAR);
+    app.oscillation = true;
+    app.motion_start = "15".into();
+    app.motion_end = "105".into();
+    let before = start(&context, &mut app, SeriesKind::Motion);
+    let ribbon = |out: &egui::FullOutput| {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Mesh(mesh)
+                if mesh.vertices.first()?.color == Color32::from_rgb(255, 51, 112) =>
+            {
+                Some(mesh.clone())
+            }
+            _ => None,
+        })
+    };
+    assert!(ribbon(&before).is_none());
+    let on = click(&context, &mut app, text_center(&before, "Пуск"));
+    let mesh = ribbon(&on).unwrap();
+    let center = text_center(&on, "Пауза");
+    let tip = mesh
+        .vertices
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            a.pos
+                .distance_sq(center)
+                .total_cmp(&b.pos.distance_sq(center))
+        })
+        .unwrap()
+        .0;
+    let initial_tip = (mesh.vertices[tip].pos - center).normalized();
+    let joints = hinges(&on);
+    let initial_crank = (joints[1] - joints[0]).normalized();
+    let paused = click(&context, &mut app, center);
+    assert!(!app.playing);
+    assert_eq!(
+        ribbon(&paused).unwrap(),
+        ribbon(&paint(&context, &mut app, vec![])).unwrap()
+    );
+
+    for frame in [31, 71, 72, 110, 143, 0] {
+        app.current = frame;
+        let out = paint(&context, &mut app, vec![]);
+        let joints = hinges(&out);
+        let crank = (joints[1] - joints[0]).normalized();
+        let expected =
+            egui::emath::Rot2::from_angle(crank.angle() - initial_crank.angle()) * initial_tip;
+        let ray =
+            (ribbon(&out).unwrap().vertices[tip].pos - text_center(&out, "Пуск")).normalized();
+        assert!(
+            (ray - expected).length() < 0.025,
+            "Frame {frame}: {ray:?} vs {expected:?}"
+        );
+    }
+}
+
 fn start(context: &egui::Context, app: &mut Workbench, kind: SeriesKind) -> egui::FullOutput {
     let label = match kind {
         SeriesKind::Analysis => "Стандартные 12",

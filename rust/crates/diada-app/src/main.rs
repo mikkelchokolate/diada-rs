@@ -9,6 +9,7 @@ mod failure;
 mod fields;
 mod live_preview;
 mod planetary;
+mod playback_glow;
 mod plots;
 mod preview;
 mod results;
