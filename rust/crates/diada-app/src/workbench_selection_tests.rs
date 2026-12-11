@@ -144,6 +144,59 @@ fn hinges(output: &egui::FullOutput) -> Vec<egui::Pos2> {
     positions
 }
 
+#[test]
+fn gearbox_opens_from_toolbar_and_keeps_stages_and_mechanism_on_close() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    ctx.global_style_mut(|s| s.animation_time = 0.0);
+    app.dirty = true;
+    paint(&ctx, &mut app, vec![]);
+    let mut view = paint(&ctx, &mut app, vec![]);
+    for label in [
+        "Редуктор   »",
+        "+ Ступень",
+        "Однорядная",
+        "Двухрядная · смешанное зацепление",
+        "Ряд II",
+        "Подобрать",
+    ] {
+        let point = text_center(&view, label);
+        view = click(&ctx, &mut app, point);
+    }
+    text_center(&view, "Подобран минимальный делительный габарит.");
+    text_center(&view, "Ступень 2");
+    escape(&ctx, &mut app);
+    assert!(!app.gearbox.is_open());
+    assert!(app.dirty && app.document.is_some() && app.undo.is_empty());
+    view = paint(&ctx, &mut app, vec![]);
+    view = click(&ctx, &mut app, text_center(&view, "Редуктор   »"));
+    text_center(&view, "Ступень 2");
+    text_center(&view, "Ряд II");
+    let point = text_center(&view, "Закрыть");
+    click(&ctx, &mut app, point);
+    assert!(!app.gearbox.is_open());
+}
+
+#[test]
+fn gearbox_drawer_lurches_right_overshoots_and_stops() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    paint(&ctx, &mut app, vec![]);
+    let view = paint(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, text_center(&view, "Редуктор   »"));
+    let mut positions = Vec::new();
+    for _ in 0..95 {
+        paint(&ctx, &mut app, vec![]);
+        let area = egui::AreaState::load(&ctx, egui::Id::new("planetary_calculator")).unwrap();
+        positions.push(area.rect().left());
+    }
+    let rest = *positions.last().unwrap();
+    assert!(positions[0] < 0.0 && rest > 0.0);
+    assert!(positions.iter().any(|&x| x > rest + 50.0));
+    assert!(positions.windows(2).any(|p| p[0] - p[1] > 5.0));
+    assert!(positions.iter().rev().take(8).all(|&x| x == rest));
+}
+
 fn canvas_blank(output: &egui::FullOutput) -> egui::Pos2 {
     let canvas = output
         .shapes

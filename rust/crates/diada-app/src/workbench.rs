@@ -84,6 +84,7 @@ pub struct Workbench {
     selection: ReportSelection,
     selection_open: bool,
     help: bool,
+    gearbox: crate::planetary::Gearbox,
     section: &'static str,
     graph: crate::plots::GraphChoice,
     capture: Option<crate::capture::Capture>,
@@ -205,6 +206,7 @@ impl Workbench {
             selection: Default::default(),
             selection_open: false,
             help: false,
+            gearbox: Default::default(),
             section: "Размеры",
             graph: Default::default(),
             capture: crate::capture::Capture::from_args(),
@@ -1266,6 +1268,7 @@ impl Workbench {
                 }
             }
             ui.checkbox(&mut self.view.grid, "Сетка");
+            self.gearbox.launch_button(ui);
             if self.receiver.is_some() {
                 ui.spinner();
                 ui.label("Расчёт…");
@@ -1375,11 +1378,12 @@ impl Workbench {
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.answer).desired_width(f32::INFINITY),
                     );
-                    if self.focus {
+                    if self.focus && !self.gearbox.is_open() {
                         response.request_focus();
                         self.focus = false;
                     }
-                    let enter = (response.has_focus() || response.lost_focus())
+                    let enter = !self.gearbox.is_open()
+                        && (response.has_focus() || response.lost_focus())
                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         if ui.button("Принять").clicked() || enter {
@@ -2556,8 +2560,11 @@ impl eframe::App for Workbench {
         self.hover_answer = None;
         let ctx = ui.ctx().clone();
         self.receive();
-        self.shortcuts(&ctx);
+        if !self.gearbox.is_open() {
+            self.shortcuts(&ctx);
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.dirty && self.capture.is_none() {
+            self.gearbox.close();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending = Some(Action::Close);
         }
@@ -2625,6 +2632,16 @@ impl eframe::App for Workbench {
         }
         self.selection_dialog(&ctx);
         self.modal(&ctx);
+        if let Some(capture) = self.capture.as_ref().filter(|c| c.view == "planetary") {
+            // Frame zero captures the settled calculator. Positive frames sample the entrance at 60 Hz.
+            let elapsed = if capture.frame == 0 {
+                2.0
+            } else {
+                (capture.frame - 1) as f64 / 60.0
+            };
+            self.gearbox.open(ctx.input(|i| i.time) - elapsed);
+        }
+        self.gearbox.show(&ctx);
         if let Some(capture) = &mut self.capture {
             capture.update(
                 &ctx,

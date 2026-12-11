@@ -8,6 +8,7 @@ mod dyad_feedback;
 mod failure;
 mod fields;
 mod live_preview;
+mod planetary;
 mod plots;
 mod preview;
 mod results;
