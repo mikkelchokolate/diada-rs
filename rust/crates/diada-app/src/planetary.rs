@@ -1,3 +1,5 @@
+mod drives;
+use drives::{Drive, Kind};
 mod drawing;
 mod model;
 mod smirnov;
@@ -12,7 +14,7 @@ const ERROR: Color32 = Color32::from_rgb(156, 50, 32);
 
 pub struct Gearbox {
     opened_at: Option<f64>,
-    stages: Vec<Stage>,
+    stages: Vec<Drive>,
     selected: usize,
     method: Method,
     rpm: f64,
@@ -26,7 +28,7 @@ impl Default for Gearbox {
     fn default() -> Self {
         Self {
             opened_at: None,
-            stages: vec![Stage::example(Layout::Simple)],
+            stages: vec![Drive::default()],
             selected: 0,
             method: Method::Willis,
             rpm: 1500.0,
@@ -79,15 +81,24 @@ impl Gearbox {
         self.opened_at = Some(time);
     }
 
-    pub fn select_smirnov_capture(&mut self, view: &str) {
+    pub fn select_capture(&mut self, view: &str) {
+        let drive = &mut self.stages[self.selected];
+        drive.kind = match view {
+            "gearbox-wave" => Kind::Wave,
+            "gearbox-worm" => Kind::Worm,
+            _ => Kind::Planetary,
+        };
+        if drive.kind != Kind::Planetary {
+            return;
+        }
         let layout = match view {
             "planetary-smirnov-mixed" => Layout::Mixed,
             "planetary-smirnov-internal" => Layout::Internal,
             "planetary-smirnov-external" => Layout::External,
             _ => Layout::Simple,
         };
-        if self.stages[self.selected].layout != layout {
-            self.stages[self.selected] = Stage::example(layout);
+        if self.stages[self.selected].planetary.layout != layout {
+            self.stages[self.selected].planetary = Stage::example(layout);
         }
         self.method = Method::Smirnov;
     }
@@ -107,7 +118,7 @@ impl Gearbox {
                 .min_size(vec2(166.0, 38.0));
         if ui
             .add(button)
-            .on_hover_text("Открыть расчёт планетарного редуктора")
+            .on_hover_text("Открыть расчёт редуктора")
             .clicked()
         {
             self.open(ui.input(|i| i.time));
@@ -117,16 +128,15 @@ impl Gearbox {
     pub fn show(&mut self, ctx: &egui::Context) {
         let Some(start) = self.opened_at else { return };
         let screen = ctx.content_rect();
-        let width = (screen.width() - 24.0).min(if self.method == Method::Smirnov {
-            1150.0
-        } else {
-            940.0
-        });
-        let height = (screen.height() - 28.0).min(if self.method == Method::Smirnov {
-            1010.0
-        } else {
-            730.0
-        });
+        let smirnov =
+            self.stages[self.selected].kind == Kind::Planetary && self.method == Method::Smirnov;
+        let width = (screen.width() - 24.0).min(if smirnov { 1150.0 } else { 940.0 });
+        let panel_height = match self.stages[self.selected].kind {
+            Kind::Planetary if smirnov => 1010.0,
+            Kind::Planetary => 730.0,
+            Kind::Wave | Kind::Worm => 630.0,
+        };
+        let height = (screen.height() - 28.0).min(panel_height);
         let t = if ctx.global_style().animation_time > 0.0 {
             ((ctx.input(|i| i.time) - start) as f32 / 1.25).clamp(0.0, 1.0)
         } else {
@@ -169,7 +179,7 @@ impl Gearbox {
                 painter.text(
                     ghost + vec2(12.0, 4.0),
                     Align2::LEFT_TOP,
-                    "Планетарный редуктор",
+                    "Расчёт редуктора",
                     egui::FontId::proportional(17.0),
                     Color32::WHITE,
                 );
@@ -191,11 +201,24 @@ impl Gearbox {
                 ui.set_min_height(size.y);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Планетарный редуктор")
+                        RichText::new("Расчёт редуктора")
                             .size(26.0)
                             .strong()
                             .color(INK),
                     );
+                    ui.separator();
+                    for kind in [Kind::Planetary, Kind::Wave, Kind::Worm] {
+                        if ui
+                            .selectable_value(
+                                &mut self.stages[self.selected].kind,
+                                kind,
+                                kind.name(),
+                            )
+                            .changed()
+                        {
+                            self.select(self.selected);
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Закрыть").clicked() {
                             ui.close();
@@ -205,6 +228,20 @@ impl Gearbox {
                 ui.separator();
                 self.stage_bar(ui);
                 ui.separator();
+                let kind = self.stages[self.selected].kind;
+                if kind != Kind::Planetary {
+                    let upstream = self.method.train_ratio(&self.stages[..self.selected]);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("drive", kind))
+                        .max_height(size.y - 117.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            self.stages[self.selected].show(ui, upstream.map(|u| self.rpm / u));
+                        });
+                    ui.separator();
+                    self.totals(ui);
+                    return;
+                }
                 ui.horizontal(|ui| {
                     ui.strong("Метод");
                     ui.selectable_value(&mut self.method, Method::Willis, "Виллис");
@@ -224,7 +261,7 @@ impl Gearbox {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         if self.method == Method::Smirnov {
-                            let stage = &self.stages[self.selected];
+                            let stage = &self.stages[self.selected].planetary;
                             match smirnov::VelocityPlan::new(stage) {
                                 Ok(plan) => {
                                     let upstream =
@@ -272,7 +309,7 @@ impl Gearbox {
         ui.horizontal(|ui| {
             let mut reveal_selected = false;
             if ui.button("+ Ступень").clicked() {
-                self.stages.push(Stage::example(Layout::Simple));
+                self.stages.push(Drive::default());
                 self.select(self.stages.len() - 1);
                 reveal_selected = true;
             }
@@ -305,7 +342,7 @@ impl Gearbox {
     }
 
     fn choose_layout(&mut self, ui: &mut egui::Ui, width: f32) {
-        let stage = &mut self.stages[self.selected];
+        let stage = &mut self.stages[self.selected].planetary;
         let mut layout = stage.layout;
         egui::ComboBox::from_id_salt("gear_layout")
             .selected_text(layout.name())
@@ -328,7 +365,7 @@ impl Gearbox {
             ui.strong("Схема ступени");
             self.choose_layout(ui, ui.available_width());
         }
-        let stage = &mut self.stages[self.selected];
+        let stage = &mut self.stages[self.selected].planetary;
         let layout = stage.layout;
         let simple = layout == Layout::Simple;
         ui.horizontal(|ui| {
@@ -432,7 +469,7 @@ impl Gearbox {
     }
 
     fn picture(&mut self, ui: &mut egui::Ui, height: f32) {
-        let stage = &self.stages[self.selected];
+        let stage = &self.stages[self.selected].planetary;
         let upstream = self.method.train_ratio(&self.stages[..self.selected]);
         let solution = stage.solve();
         ui.horizontal(|ui| {

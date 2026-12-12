@@ -178,6 +178,31 @@ fn gearbox_opens_from_toolbar_and_keeps_stages_and_mechanism_on_close() {
 }
 
 #[test]
+fn gearbox_combines_wave_and_worm_stages_and_remembers_the_fixed_wheel() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    ctx.global_style_mut(|s| s.animation_time = 0.0);
+    paint(&ctx, &mut app, vec![]);
+    let mut view = paint(&ctx, &mut app, vec![]);
+    for label in [
+        "Редуктор   »",
+        "Волновой",
+        "Гибкое",
+        "+ Ступень",
+        "Червячный",
+    ] {
+        view = click(&ctx, &mut app, text_center(&view, label));
+    }
+    text_center(&view, "uΣ = 2020");
+    view = click(&ctx, &mut app, text_center(&view, "Ступень 1"));
+    text_center(&view, "u = 101");
+    view = click(&ctx, &mut app, text_center(&view, "Жёсткое"));
+    text_center(&view, "uΣ = -2000");
+    view = click(&ctx, &mut app, text_center(&view, "Удалить"));
+    text_center(&view, "uΣ = 20");
+}
+
+#[test]
 fn smirnov_button_draws_the_selected_stage_with_numeric_substitutions() {
     let ctx = egui::Context::default();
     let mut app = loaded(&ctx);

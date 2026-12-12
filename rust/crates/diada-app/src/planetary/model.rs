@@ -1,4 +1,4 @@
-use super::smirnov::VelocityPlan;
+use super::{drives::Drive, smirnov::VelocityPlan};
 use std::f64::consts::PI;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -317,14 +317,18 @@ impl Stage {
 }
 
 impl Method {
-    pub(super) fn train_ratio(self, stages: &[Stage]) -> Option<f64> {
+    pub(super) fn train_ratio(self, stages: &[Drive]) -> Option<f64> {
         stages.iter().try_fold(1.0, |total, stage| {
-            let ratio = match self {
-                Self::Willis => stage.solve().ok()?.ratio,
-                Self::Smirnov => VelocityPlan::new(stage).ok()?.ratio(),
-            };
+            let ratio = stage.ratio(self)?;
             let product = total * ratio;
             (product != 0.0 && product.is_finite()).then_some(product)
+        })
+    }
+
+    pub fn planetary_ratio(self, stage: &Stage) -> Option<f64> {
+        Some(match self {
+            Self::Willis => stage.solve().ok()?.ratio,
+            Self::Smirnov => VelocityPlan::new(stage).ok()?.ratio(),
         })
     }
 }
@@ -414,7 +418,7 @@ mod tests {
         for method in [Method::Willis, Method::Smirnov] {
             assert!(
                 method
-                    .train_ratio(&[stage.clone(), locked.clone()])
+                    .train_ratio(&[stage.clone().into(), locked.clone().into()])
                     .is_none()
             );
         }
@@ -434,7 +438,7 @@ mod tests {
         let mut found = stage.clone();
         found.teeth = found.synthesize().unwrap();
         assert!(found.error_pct(found.solve().unwrap().ratio) <= 5.0);
-        let train = [Stage::example(Layout::Mixed), stage];
+        let train = [Stage::example(Layout::Mixed).into(), stage.into()];
         for method in [Method::Willis, Method::Smirnov] {
             near(method.train_ratio(&train).unwrap(), 8.0 * -37.7);
         }
