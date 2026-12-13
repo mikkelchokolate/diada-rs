@@ -14,6 +14,7 @@ mod plots;
 mod preview;
 mod results;
 mod schematic_layout;
+mod sketch;
 mod structure_form;
 mod trajectory_trace;
 mod ui_numbers;

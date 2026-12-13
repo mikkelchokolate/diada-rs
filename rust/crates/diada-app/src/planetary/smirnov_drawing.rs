@@ -879,10 +879,11 @@ mod tests {
                             )),
                             ..Default::default()
                         };
-                        let output = ctx.run_ui(input, |ui| {
+                        let mut output = ctx.run_ui(input, |ui| {
                             ui.set_width(width);
                             sheet(ui, &plan, &stage, dir);
                         });
+                        output.textures_delta.clear();
                         let mut text = Vec::new();
                         for item in &output.shapes {
                             if let Shape::Text(glyph) = &item.shape {

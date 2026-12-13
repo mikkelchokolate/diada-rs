@@ -250,6 +250,7 @@ limitations under the License.
 ========================================================================
 adler2-2.0.1-LICENSE-MIT
 glow-0.17.0-LICENSE-MIT
+itoa-1.0.19-LICENSE-MIT
 once_cell-1.21.4-LICENSE-MIT
 pin-project-lite-0.2.17-LICENSE-MIT
 proc-macro2-1.0.107-LICENSE-MIT
@@ -258,12 +259,15 @@ rustc-hash-1.1.0-LICENSE-MIT
 rustc-hash-2.1.3-LICENSE-MIT
 serde-1.0.229-LICENSE-MIT
 serde_core-1.0.229-LICENSE-MIT
+serde_derive-1.0.229-LICENSE-MIT
+serde_json-1.0.154-LICENSE-MIT
 smol_str-0.2.2-LICENSE-MIT
 syn-2.0.119-LICENSE-MIT
 syn-3.0.9-LICENSE-MIT
 thiserror-2.0.21-LICENSE-MIT
 thiserror-impl-2.0.21-LICENSE-MIT
 unicode-ident-1.0.27-LICENSE-MIT
+zmij-1.0.23-LICENSE-MIT
 ========================================================================
 
 Permission is hereby granted, free of charge, to any
@@ -4130,12 +4134,15 @@ also attempt to load `glGenFramebuffersEXT` as a fallback.
 
 ========================================================================
 glifo-0.2.0-LICENSE-APACHE
+itoa-1.0.19-LICENSE-APACHE
 litrs-1.0.1-LICENSE-APACHE
 proc-macro2-1.0.107-LICENSE-APACHE
 quote-1.0.47-LICENSE-APACHE
 rustc-hash-2.1.3-LICENSE-APACHE
 serde-1.0.229-LICENSE-APACHE
 serde_core-1.0.229-LICENSE-APACHE
+serde_derive-1.0.229-LICENSE-APACHE
+serde_json-1.0.154-LICENSE-APACHE
 syn-2.0.119-LICENSE-APACHE
 syn-3.0.9-LICENSE-APACHE
 thiserror-2.0.21-LICENSE-APACHE

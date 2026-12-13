@@ -3,7 +3,7 @@
 use diada_core::{CoreError, GroupKind, LinkId, Mechanism, PairId, PairKind, Real48};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 #[path = "label_layout.rs"]
-mod label_layout;
+pub(crate) mod label_layout;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectKey {

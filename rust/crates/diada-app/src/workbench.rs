@@ -21,6 +21,7 @@ enum Tab {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
+    Sketch,
     New,
     Open,
     Close,
@@ -41,6 +42,9 @@ struct Edit {
 }
 
 pub struct Workbench {
+    sketch: Option<crate::sketch::Editor>,
+    sketch_was_dirty: bool,
+    saved_sheet: Option<(Vec<u8>, crate::sketch::Sheet)>,
     document: Option<EditableDialogue>,
     draft: Option<DialogueController>,
     structure: Option<crate::structure_form::StructureForm>,
@@ -130,7 +134,19 @@ impl Workbench {
                 app.section = "Структура";
             }
         }
-        if app
+        if let Some(view) = app
+            .capture
+            .as_ref()
+            .map(|c| c.view.clone())
+            .filter(|v| v.starts_with("sketch"))
+        {
+            if app.sketch.is_none() {
+                app.open_sketch();
+            }
+            if let Some(editor) = &mut app.sketch {
+                editor.capture(&view);
+            }
+        } else if app
             .capture
             .as_ref()
             .is_some_and(|c| c.view == "connections")
@@ -161,10 +177,21 @@ impl Workbench {
                 app.calculate();
             }
         }
+        if app.capture.is_none()
+            && app.sketch.is_none()
+            && app.document.is_none()
+            && app.draft.is_none()
+            && app.error.is_none()
+        {
+            app.open_sketch();
+        }
         app
     }
     fn blank() -> Self {
         Self {
+            sketch: None,
+            sketch_was_dirty: false,
+            saved_sheet: None,
             document: None,
             draft: None,
             structure: None,
@@ -218,22 +245,47 @@ impl Workbench {
         }
     }
     pub fn load_path(&mut self, path: PathBuf) {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("diada"))
+        {
+            match crate::sketch::Editor::open(&path) {
+                Ok(editor) => {
+                    self.reset();
+                    self.source = InputSource::File;
+                    self.sketch = Some(editor);
+                    self.notice.clear();
+                }
+                Err(e) => self.error = Some(e),
+            }
+            return;
+        }
         let title = path
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let result = std::fs::read(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| {
-                let mut draft = DialogueController::resume(Journal::from_bytes(&bytes), title);
-                let state = draft
-                    .next(&TpNumbers)
-                    .map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
-                Ok((draft, state))
-            });
-        match result {
-            Ok((draft, state)) => {
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                return;
+            }
+        };
+        let mut draft = DialogueController::resume(Journal::from_bytes(&bytes), &title);
+        match draft.next(&TpNumbers) {
+            Ok(DialogueState::Question { preview, .. })
+                if draft
+                    .bindings()
+                    .iter()
+                    .any(|b| b.path == FieldPath::ConfirmGroups) =>
+            {
+                self.reset();
+                self.source = InputSource::File;
+                self.sketch = Some(crate::sketch::Editor::resume_dimensions(&draft, &preview));
+                self.notice = "В файле заполнена часть данных. Продолжите ввод на эскизе.".into();
+            }
+            Ok(state) => {
                 self.reset();
                 self.path = Some(path);
                 self.source = InputSource::File;
@@ -241,10 +293,24 @@ impl Workbench {
                 self.accept(state);
                 self.dirty = false;
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => {
+                if let Some(editor) =
+                    crate::sketch::Editor::recover_groups(draft.current_journal(), &title)
+                {
+                    self.reset();
+                    self.source = InputSource::File;
+                    self.sketch = Some(editor);
+                    self.notice = "Список диад в файле пуст. Проверьте подобранный порядок на вкладке «Связи».".into();
+                } else {
+                    self.error = Some(format!("Не удалось прочитать файл. {e}"));
+                }
+            }
         }
     }
     fn reset(&mut self) {
+        self.sketch = None;
+        self.saved_sheet = None;
+        self.sketch_was_dirty = false;
         self.hover_answer = None;
         self.document = None;
         self.draft = None;
@@ -282,6 +348,11 @@ impl Workbench {
     fn perform(&mut self, action: Action) {
         self.pending = None;
         match action {
+            Action::Sketch => {
+                self.reset();
+                self.source = InputSource::Keyboard;
+                self.open_sketch();
+            }
             Action::New => {
                 self.reset();
                 self.source = InputSource::Keyboard;
@@ -293,7 +364,7 @@ impl Workbench {
             }
             Action::Open => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Механизм ДиАДА", &["di", "DI"])
+                    .add_filter("Механизм или эскиз ДиАДА", &["di", "DI", "diada"])
                     .pick_file()
                 {
                     self.load_path(path);
@@ -553,6 +624,70 @@ impl Workbench {
         self.v_view.fit_bounds = None;
         self.a_view.fixed_bounds = None;
         self.a_view.fit_bounds = None;
+    }
+    fn open_sketch(&mut self) {
+        self.sketch_was_dirty = self.dirty;
+        self.sketch = Some(crate::sketch::Editor::new(
+            self.document
+                .as_ref()
+                .map(|doc| (doc.loaded(), self.fields.as_slice())),
+        ));
+        if let (Some((bytes, sheet)), Some(doc), Some(editor)) =
+            (&self.saved_sheet, &self.document, &mut self.sketch)
+            && *bytes == doc.current_journal().to_bytes()
+        {
+            editor.restore_inputs(sheet, &self.fields);
+        }
+        self.error = None;
+        self.edit = None;
+        self.playing = false;
+        self.notice.clear();
+    }
+
+    fn finish_sketch(&mut self, action: crate::sketch::Intent) -> bool {
+        use crate::sketch::Intent;
+        let Some(editor) = self.sketch.as_ref() else {
+            return false;
+        };
+        if action == Intent::Cancel {
+            self.dirty = self.sketch_was_dirty;
+            self.sketch = None;
+            self.notice = "Ввод механизма отменён.".into();
+            return true;
+        }
+        let Some((loaded, inputs)) = editor.committed() else {
+            return false;
+        };
+        if editor.modified() || self.document.is_none() {
+            self.saved_sheet = Some((loaded.journal.to_bytes(), editor.remember()));
+            let previous = self.fields.clone();
+            self.accept(DialogueState::Complete(loaded));
+            self.fields = previous;
+            self.sync_inputs();
+            for (field, input) in self.fields.iter_mut().zip(inputs) {
+                field.start = input.start;
+            }
+            self.dirty = true;
+            self.view = Default::default();
+            self.selection = Default::default();
+        } else {
+            self.dirty = self.sketch_was_dirty;
+            self.notice = "Механизм не изменён.".into();
+        }
+        self.tab = Tab::Mechanism;
+        self.section = "Размеры";
+        self.sketch = None;
+        if action == Intent::Calculate {
+            self.calculate();
+        }
+        true
+    }
+
+    fn can_save(&self) -> bool {
+        self.sketch.as_ref().map_or_else(
+            || self.document.is_some() && self.draft.is_none() && self.structure.is_none(),
+            crate::sketch::Editor::has_data,
+        )
     }
     fn open_structure(&mut self) {
         let Some(model) = self.model().cloned() else {
@@ -832,7 +967,73 @@ impl Workbench {
             next_hint,
         ))
     }
+    fn save_sketch(&mut self, save_as: bool) -> bool {
+        let Some(editor) = self.sketch.as_mut().filter(|e| e.has_data()) else {
+            return false;
+        };
+        let path = editor.path.clone().filter(|_| !save_as).or_else(|| {
+            let name = self
+                .path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .map_or_else(|| "Механизм".into(), |s| s.to_string_lossy().to_string());
+            rfd::FileDialog::new()
+                .add_filter("Эскиз ДиАДА", &["diada"])
+                .set_file_name(format!("{name}.diada"))
+                .save_file()
+        });
+        let Some(path) = path else { return false };
+        match editor.save_project(&path) {
+            Ok(()) => {
+                self.dirty = false;
+                self.error = None;
+                self.notice = format!("Эскиз сохранён в {}.", path.display());
+                true
+            }
+            Err(e) => {
+                self.error = Some(e);
+                false
+            }
+        }
+    }
+    fn export_sketch(&mut self) {
+        let Some(editor) = &self.sketch else { return };
+        let Some((loaded, _)) = editor.committed() else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Механизм ДиАДА", &["DI"])
+            .set_file_name("MECHANISM.DI")
+            .save_file()
+        else {
+            return;
+        };
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("di"))
+        {
+            self.error = Some("Для экспорта выберите файл с расширением .DI.".into());
+            return;
+        }
+        let doc = if !editor.modified()
+            && let Some(old) = &self.document
+        {
+            old.clone()
+        } else {
+            EditableDialogue::from_loaded(loaded)
+        };
+        match doc.save(&path) {
+            Ok(_) => {
+                self.error = None;
+                self.notice = format!("Механизм экспортирован в {}.", path.display());
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
     fn save(&mut self, save_as: bool) -> bool {
+        if self.sketch.is_some() {
+            return self.save_sketch(save_as);
+        }
         if self.draft.is_some() || self.structure.is_some() {
             self.error = Some("Завершите изменение структуры перед сохранением.".into());
             return false;
@@ -870,6 +1071,10 @@ impl Workbench {
         }
     }
     fn undo(&mut self) {
+        if let Some(editor) = &mut self.sketch {
+            editor.undo(false);
+            return;
+        }
         if self.structure.is_some() {
             return;
         }
@@ -894,6 +1099,10 @@ impl Workbench {
         }
     }
     fn redo(&mut self) {
+        if let Some(editor) = &mut self.sketch {
+            editor.undo(true);
+            return;
+        }
         if self.draft.is_some() || self.structure.is_some() {
             return;
         }
@@ -1185,33 +1394,46 @@ impl Workbench {
             );
             ui.separator();
             if ui.button("Создать").clicked() {
-                self.request(Action::New);
+                self.request(Action::Sketch);
             }
             if ui.button("Открыть…").clicked() {
                 self.request(Action::Open);
             }
             if ui
                 .add_enabled(
-                    self.document.is_some() && self.draft.is_none() && self.structure.is_none(),
-                    egui::Button::new("Сохранить"),
+                    self.can_save(),
+                    egui::Button::new(if self.sketch.is_some() {
+                        "Сохранить эскиз"
+                    } else {
+                        "Сохранить"
+                    }),
                 )
                 .clicked()
             {
                 self.save(false);
             }
-            if ui
-                .add_enabled(
-                    self.document.is_some() && self.draft.is_none() && self.structure.is_none(),
-                    egui::Button::new("Сохранить как…"),
-                )
+            if let Some(editor) = &self.sketch {
+                if ui
+                    .add_enabled(editor.valid(), egui::Button::new("Экспорт .DI…"))
+                    .clicked()
+                {
+                    self.export_sketch();
+                }
+            } else if ui
+                .add_enabled(self.can_save(), egui::Button::new("Сохранить как…"))
                 .clicked()
             {
                 self.save(true);
             }
             if ui
                 .add_enabled(
-                    self.structure.is_none()
-                        && (!self.undo.is_empty() || !self.draft_undo.is_empty()),
+                    self.sketch.as_ref().map_or_else(
+                        || {
+                            self.structure.is_none()
+                                && (!self.undo.is_empty() || !self.draft_undo.is_empty())
+                        },
+                        crate::sketch::Editor::can_undo,
+                    ),
                     egui::Button::new("Отменить"),
                 )
                 .clicked()
@@ -1220,7 +1442,14 @@ impl Workbench {
             }
             if ui
                 .add_enabled(
-                    self.draft.is_none() && self.structure.is_none() && !self.redo.is_empty(),
+                    self.sketch.as_ref().map_or_else(
+                        || {
+                            self.draft.is_none()
+                                && self.structure.is_none()
+                                && !self.redo.is_empty()
+                        },
+                        crate::sketch::Editor::can_redo,
+                    ),
                     egui::Button::new("Повторить"),
                 )
                 .clicked()
@@ -1231,12 +1460,15 @@ impl Workbench {
                 if ui.button("Справка").clicked() {
                     self.help = true;
                 }
+                let path = self
+                    .sketch
+                    .as_ref()
+                    .and_then(|e| e.path.as_ref())
+                    .or(self.path.as_ref());
                 ui.add(
                     egui::Label::new(format!(
                         "{}{}",
-                        self.path
-                            .as_ref()
-                            .and_then(|p| p.file_name())
+                        path.and_then(|p| p.file_name())
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "Новый механизм".into()),
                         if self.dirty { " •" } else { "" }
@@ -1244,15 +1476,19 @@ impl Workbench {
                     .truncate(),
                 )
                 .on_hover_text(
-                    self.path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
+                    path.map(|p| p.display().to_string())
                         .unwrap_or_else(|| "Новый механизм".into()),
                 );
             });
         });
         ui.horizontal(|ui| {
-            if self.structure.is_some() {
+            if let Some(editor) = &mut self.sketch {
+                editor.ribbon(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.gearbox.launch_button(ui)
+                });
+                return;
+            } else if self.structure.is_some() {
                 ui.strong("Ввод структуры");
             } else {
                 for (tab, label) in [
@@ -1458,10 +1694,12 @@ impl Workbench {
             self.analysis_panel(ui);
         } else {
             ui.heading("ДиАДА");
-            ui.label("Схема, параметры и вопрос рядом. При вводе выделяются элементы, к которым относится вопрос.");
+            ui.label(
+                "Нарисуйте механизм на поле, выберите готовую схему или введите пары в таблицу.",
+            );
             ui.add_space(18.0);
             if ui.button("Создать механизм").clicked() {
-                self.request(Action::New);
+                self.request(Action::Sketch);
             }
             if ui.button("Открыть .DI…").clicked() {
                 self.request(Action::Open);
@@ -1478,6 +1716,10 @@ impl Workbench {
             self.motion_end.clone(),
         );
         let mut command = None;
+        if ui.button("Редактировать механизм").clicked() {
+            self.open_sketch();
+            return;
+        }
         ui.heading("Параметры расчёта");
         egui::ScrollArea::vertical()
             .id_salt("analysis_settings")
@@ -1750,7 +1992,28 @@ impl Workbench {
                     });
             });
         if let Some(path) = chosen {
-            self.start_edit(path);
+            // Independent values retain their small, reversible quick editor.
+            // Changes that introduce new dependent fields use the whole sheet.
+            let single_value = matches!(
+                path,
+                FieldPath::GroundX(_)
+                    | FieldPath::GroundY(_)
+                    | FieldPath::GroundAngle(_)
+                    | FieldPath::InputGuideAngle(_)
+                    | FieldPath::PointAngle(_)
+                    | FieldPath::ForceAngle(_)
+                    | FieldPath::Moment(_)
+                    | FieldPath::Mass(_)
+                    | FieldPath::Inertia(_)
+            );
+            if self.document.is_some() && self.draft.is_none() && !single_value {
+                self.open_sketch();
+                if let (Some(editor), Some(doc)) = (&mut self.sketch, &self.document) {
+                    editor.select(&path, &doc.loaded().mechanism);
+                }
+            } else {
+                self.start_edit(path);
+            }
         } else if background.clicked() {
             self.clear_selection();
         }
@@ -2492,12 +2755,7 @@ impl Workbench {
                 ui.label("Сохранить текущий механизм перед продолжением?");
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(
-                            self.document.is_some()
-                                && self.draft.is_none()
-                                && self.structure.is_none(),
-                            egui::Button::new("Сохранить"),
-                        )
+                        .add_enabled(self.can_save(), egui::Button::new("Сохранить"))
                         .clicked()
                     {
                         choice = Some(0);
@@ -2535,14 +2793,32 @@ impl Workbench {
             }
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S)) {
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::S)
+        }) {
+            self.save(true);
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S)) {
             self.save(false);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::O)) {
             self.request(Action::Open);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::N)) {
-            self.request(Action::New);
+            self.request(Action::Sketch);
+        }
+        if self.sketch.is_some() {
+            if !ctx.egui_wants_keyboard_input() {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Z)) {
+                    self.undo();
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Y)) {
+                    self.redo();
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.help = false;
+            }
+            return;
         }
         if self.structure.is_none()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Z))
@@ -2594,6 +2870,19 @@ impl eframe::App for Workbench {
         self.hover_answer = None;
         let ctx = ui.ctx().clone();
         self.receive();
+        if self.sketch.is_some()
+            && ctx.input(|i| {
+                i.pointer.any_pressed()
+                    || i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::Text(_) | egui::Event::Key { pressed: true, .. }
+                        )
+                    })
+            })
+        {
+            self.notice.clear();
+        }
         if !self.gearbox.is_open() {
             self.shortcuts(&ctx);
         }
@@ -2618,12 +2907,38 @@ impl eframe::App for Workbench {
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         let glow = egui::Panel::bottom("status")
             .show(ui, |ui| {
-                ui.small(&self.notice);
-                self.controls(ui)
+                if let Some(editor) = &self.sketch {
+                    let message = self.error.as_deref().unwrap_or_else(|| {
+                        if self.notice.is_empty() {
+                            editor.instruction()
+                        } else {
+                            &self.notice
+                        }
+                    });
+                    let color = if self.error.is_some() {
+                        Color32::from_rgb(165, 52, 32)
+                    } else {
+                        Color32::from_rgb(57, 79, 98)
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(message).size(13.).color(color)).truncate(),
+                    )
+                    .on_hover_text(message);
+                    None
+                } else {
+                    ui.small(&self.notice);
+                    self.controls(ui)
+                }
             })
             .inner;
         self.record_motion_trace();
-        if self.structure.is_some() {
+        if let Some(editor) = &mut self.sketch {
+            let intent = editor.ui(ui);
+            self.dirty = editor.dirty(self.sketch_was_dirty);
+            if let Some(intent) = intent {
+                self.finish_sketch(intent);
+            }
+        } else if self.structure.is_some() {
             egui::Panel::right("structure_editor")
                 .default_size(460.0)
                 .min_size(420.0)
@@ -2696,16 +3011,24 @@ impl eframe::App for Workbench {
                     && (self.series.is_some()
                         || self.document.is_none()
                         || self.error.is_some()
-                        || self.structure.is_some()),
+                        || self.structure.is_some()
+                        || self.sketch.is_some()),
             );
         }
         if self.help {
-            egui::Window::new("Работа с ДиАДА").open(&mut self.help).default_width(520.0).show(&ctx,|ui|{
-            ui.heading("Схема, параметры и вопрос рядом");ui.label("Создайте механизм: задайте все пары и звенья в общей таблице связей, затем ответьте на вопросы о стойке, входах, размерах и нагрузках. Можно открыть готовый .DI. Выберите параметр в таблице для изменения. После изменения структуры зависимые размеры вводятся заново.");
-            ui.separator();ui.label("Расчёт использует положение, скорость, ускорение и шаг каждого входа. Стандартная серия: 12 положений через 30°, скорость 1, ускорение 0. Движение — 72 кадра на проход; качание идёт в обе стороны. Графики — 73 точки 0–360° включительно.");
-            ui.separator();ui.label(".DI — описание механизма; .DIF — совместимый текстовый отчёт DOS для чтения и последующей печати. Неопределённые значения не выдаются как достоверные результаты.");
-            ui.separator();ui.label("Колесо — масштаб; перетаскивание — перемещение. Ctrl+S — сохранить, Ctrl+O — открыть, Ctrl+N — создать, Ctrl+Z/Ctrl+Y — отменить/повторить. Стрелки влево/вправо — положение серии.");
-        });
+            egui::Window::new("Работа с ДиАДА").open(&mut self.help).default_width(520.0).vscroll(true).show(&ctx,|ui|{
+                ui.heading("Ввод механизма");
+                ui.label("Выберите «Звено». Поставьте опору O и щёлкните в местах шарниров. Завершите цепь опорой или ползуном. Для ответвления нажмите Esc, выберите «Звено» и щёлкните на шарнире или стержне.");
+                ui.label("«Наклон» задаёт ось ползуна. Укажите шарнир, затем вторую точку или введите угол от +X против часовой стрелки. Нажмите Enter. В таблице можно повернуть ось вокруг её опорной точки.");
+                ui.label("Нажмите «Ввести координаты» и вставьте столбцы X и Y в ячейку X. Задайте размеры в миллиметрах, углы в градусах. Пустое поле или ? оставляет величину неизвестной. Вычисленные числа выделены бирюзовым. Если есть два положения, выберите точку на чертеже.");
+                ui.label("Во вкладке «Связи» задайте пары, стойку и входы. Программа подберёт диады. Для ручного ввода снимите флажок автоподбора. Точки, центры масс и нагрузки находятся на вкладке «Точки и силы».");
+                ui.separator();
+                ui.label("Колесо меняет масштаб, перетаскивание фона сдвигает чертёж. Shift привязывает курсор к сетке. Щёлкните по размеру для ввода числа или перетащите шарнир с Alt для изменения размеров.");
+                ui.label("Ctrl+N создаёт эскиз. Ctrl+O открывает файл. Ctrl+S сохраняет, Ctrl+Shift+S вызывает «Сохранить как…». Ctrl+Z и Ctrl+Y отменяют и возвращают действия.");
+                ui.label("Файл .diada сохраняет эскиз с исходными данными и пропусками. Файл .DI содержит размеры механизма в метрах. Отчёт .DIF предназначен для чтения и печати.");
+                ui.separator();
+                ui.label("Для расчёта задайте положение, скорость, ускорение и шаг входов. Стандартная серия содержит 12 положений через 30°. Движение занимает 72 кадра на проход. Графики строятся по 73 точкам от 0 до 360°. Стрелки влево и вправо переключают положения.");
+            });
         }
     }
 }
