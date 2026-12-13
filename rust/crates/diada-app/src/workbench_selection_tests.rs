@@ -324,6 +324,30 @@ fn slider_examples_keep_their_labels_separate_at_two_window_sizes() {
             if file == "slider-offset.diada" {
                 assert!(labels.iter().any(|(s, _)| *s == "C₂"));
                 assert!(labels.iter().any(|(s, _)| *s == "-200 мм"));
+                let pin = rightmost_pin(&frame);
+                let number = labels.iter().find(|(s, _)| *s == "3").unwrap().1;
+                for shape in &frame.shapes {
+                    match &shape.shape {
+                        egui::Shape::LineSegment { points: [a, b], .. }
+                            if (a.distance(*b) - 120.).abs() < 0.01 =>
+                        {
+                            assert!(!number.intersects(egui::Rect::from_two_pos(*a, *b)));
+                        }
+                        egui::Shape::Path(p) if !p.closed && p.points.len() == 3 => {
+                            let inside = egui::Rect::from_center_size(pin, egui::Vec2::splat(8.));
+                            assert!(
+                                p.points.windows(2).all(|s| {
+                                    !crate::drawing::label_layout::segment_intersects(
+                                        s[0], s[1], inside,
+                                    )
+                                }),
+                                "leader through hinge B: {:?}",
+                                p.points
+                            );
+                        }
+                        _ => {}
+                    }
+                }
             } else {
                 let pins: Vec<_> = sketch_pins(&frame).collect();
                 let [o, _, b] = pins.as_slice() else {
@@ -606,6 +630,173 @@ fn a_sketch_can_start_with_a_slider_and_continue_with_two_links() {
 }
 
 #[test]
+fn sketch_length_leader_reaches_the_crank_and_the_visible_text() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    app.sketch = Some(crate::sketch::Editor::open_example(
+        "slider-horizontal.diada",
+    ));
+    let size = egui::vec2(1280., 820.);
+    paint_at_size(&ctx, &mut app, vec![], size);
+    let frame = paint_at_size(&ctx, &mut app, vec![], size);
+    let pins: Vec<_> = sketch_pins(&frame).collect();
+    let crank = pins[0].lerp(pins[1], 0.5);
+    let text = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "400 мм" => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let leader = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Path(p)
+                if !p.closed && p.points.len() == 3 && p.points[0].distance(crank) < 10. =>
+            {
+                Some(&p.points)
+            }
+            _ => None,
+        })
+        .expect("400 mm leader");
+    assert!(leader[0].distance(crank) < 0.01, "{leader:?}");
+    assert!(text.distance_to_pos(leader[2]) < 4., "{text:?} {leader:?}");
+    assert_eq!(leader[1], leader[0].lerp(leader[2], 0.5));
+}
+
+#[test]
+fn sketch_force_arrow_touches_the_point_or_the_hinge_outline() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    for (file, radius) in [
+        ("slider-offset.diada", 3.6),
+        ("slider-horizontal.diada", 7.),
+    ] {
+        app.sketch = Some(crate::sketch::Editor::open_example(file));
+        paint(&ctx, &mut app, vec![]);
+        let frame = paint(&ctx, &mut app, vec![]);
+        let center = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if c.radius == radius && c.center.y > 150. => Some(c.center),
+                _ => None,
+            })
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .unwrap();
+        let tip = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Path(p)
+                    if p.closed
+                        && p.points.len() == 3
+                        && p.fill == egui::Color32::from_rgb(178, 70, 21)
+                        && p.points[0].y > 150. =>
+                {
+                    Some(p.points[0])
+                }
+                _ => None,
+            })
+            .expect("F3 arrowhead");
+        assert!(
+            tip.distance(center + egui::Vec2::X * radius) < 0.01,
+            "{file}: {tip:?} {center:?}"
+        );
+    }
+}
+
+#[test]
+fn sketch_draws_a_rail_only_for_a_slider_paired_with_ground() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    for (file, expected_rails) in [("slider-horizontal.diada", 1), ("slider-pivot.diada", 0)] {
+        app.sketch = Some(crate::sketch::Editor::open_example(file));
+        paint(&ctx, &mut app, vec![]);
+        let frame = paint(&ctx, &mut app, vec![]);
+        let pin = rightmost_pin(&frame);
+        let mut blocks = 0;
+        let mut rails = 0;
+        for shape in &frame.shapes {
+            match &shape.shape {
+                egui::Shape::Path(p)
+                    if p.closed
+                        && p.points.len() == 4
+                        && p.points[0].lerp(p.points[2], 0.5).distance(pin) < 0.01 =>
+                {
+                    blocks += 1
+                }
+                egui::Shape::LineSegment { points: [a, b], .. }
+                    if (a.distance(*b) - 120.).abs() < 0.01
+                        && (a.lerp(*b, 0.5).distance(pin) - 20.).abs() < 0.01 =>
+                {
+                    rails += 1
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(blocks, 1, "{file}");
+        assert_eq!(rails, expected_rails, "{file}");
+        assert!(
+            frame.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == "3" && t.pos.distance(pin) < 70.
+            )),
+            "Missing slider number in {file}"
+        );
+    }
+}
+
+#[test]
+fn alt_dragging_the_crank_pin_resizes_both_links_and_can_be_undone() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    app.sketch = Some(crate::sketch::Editor::open_example("slider-offset.diada"));
+    paint(&ctx, &mut app, vec![]);
+    let before = paint(&ctx, &mut app, vec![]);
+    let pins = sketch_pins(&before).collect::<Vec<_>>();
+    let start = pins[1];
+    let end = start + egui::vec2(40., -25.);
+    for (pos, pressed) in [(start, Some(true)), (end, None), (end, Some(false))] {
+        let mut events = vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+            egui::Event::PointerMoved(pos),
+        ];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::ALT,
+            });
+        }
+        paint(&ctx, &mut app, events);
+    }
+    paint(
+        &ctx,
+        &mut app,
+        vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+    );
+    let after = paint(&ctx, &mut app, vec![]);
+    let moved = sketch_pins(&after).collect::<Vec<_>>();
+    assert!(
+        moved[1].distance(end) < 0.1,
+        "{moved:?}, wanted A at {end:?}"
+    );
+    for i in [0, 2] {
+        assert!(moved[i].distance(pins[i]) < 0.1);
+        assert!((moved[i].distance(moved[1]) - pins[i].distance(start)).abs() > 1.);
+    }
+    let (_, inputs) = app.sketch.as_ref().unwrap().committed().unwrap();
+    assert_ne!(inputs[0].start, "75");
+    let undone = click(&ctx, &mut app, text_center(&after, "Отменить"));
+    assert!(sketch_pins(&undone).nth(1).unwrap().distance(start) < 0.1);
+}
+
+#[test]
 fn rail_clicks_reorient_the_slider_and_select_it_as_an_input() {
     let ctx = egui::Context::default();
     let (mut app, view) = slider_workbench(&ctx);
@@ -621,6 +812,41 @@ fn rail_clicks_reorient_the_slider_and_select_it_as_an_input() {
     let (_, fields) = app.sketch.as_ref().unwrap().committed().unwrap();
     assert_eq!(fields[0].name, "3");
     assert!(!fields[0].motion.rotational);
+}
+
+#[test]
+fn clicking_the_angle_edits_the_rigid_arm_without_changing_the_crank_start() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    app.load_path(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../examples/lever-right-angle.diada"),
+    );
+    paint(&ctx, &mut app, vec![]);
+    let view = paint(&ctx, &mut app, vec![]);
+    let editing = click(&ctx, &mut app, text_center(&view, "90°"));
+    text_center(&editing, "D · угол на 2");
+    paint(&ctx, &mut app, vec![egui::Event::Text("60".into())]);
+    press_key(&ctx, &mut app, egui::Key::Enter);
+    let changed = paint(&ctx, &mut app, vec![]);
+    text_center(&changed, "60°");
+    let (doc, inputs) = app.sketch.as_ref().unwrap().committed().unwrap();
+    assert_eq!(inputs[0].start, "55");
+    assert!(
+        doc.bindings
+            .iter()
+            .any(|b| matches!(b.path, FieldPath::PointAngle(_))
+                && b.answer_text(&doc.journal) == "60")
+    );
+    let undone = click(&ctx, &mut app, text_center(&changed, "Отменить"));
+    text_center(&undone, "90°");
+    click(&ctx, &mut app, text_center(&undone, "Рассчитать"));
+    if let Some(rx) = app.receiver.take() {
+        app.series = Some(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+    }
+    let frames = &app.series.as_ref().unwrap().frames;
+    assert_eq!(frames.len(), 72);
+    assert!(frames.iter().all(Result::is_ok));
 }
 
 #[test]

@@ -24,6 +24,12 @@ fn arrowhead(p: &Painter, base: Pos2, head: Vec2, color: Color32) {
     ));
 }
 
+pub(super) fn leader(p: &Painter, line: [Pos2; 3], stroke: Stroke) {
+    p.line(line.to_vec(), stroke);
+    let head = (line[0] - line[1]).normalized() * 5.5;
+    arrowhead(p, line[0] - head, head, stroke.color);
+}
+
 pub(super) fn turn_arrow(
     p: &Painter,
     origin: Pos2,
@@ -47,17 +53,15 @@ pub(super) struct Symbols<'a> {
 }
 
 impl Symbols<'_> {
-    fn rail(&self, center: Pos2, u: Vec2, half: f32, fixed: bool) {
+    fn rail(&self, center: Pos2, u: Vec2, half: f32) {
         let v = u * self.scale;
         self.p
             .line_segment([center - v * half, center + v * half], self.stroke);
-        if fixed {
-            let count = (half * self.scale / 8.).round().clamp(2., 7.) as i32;
-            let hatch = Stroke::new((self.stroke.width * 0.56).max(0.9), self.stroke.color);
-            for i in -count..=count {
-                let t = center + v * (i as f32 * (half - 4.) / count as f32);
-                self.p.line_segment([t, t - v * 5. - v.rot90() * 6.], hatch);
-            }
+        let count = (half * self.scale / 8.).round().clamp(2., 7.) as i32;
+        let hatch = Stroke::new((self.stroke.width * 0.56).max(0.9), self.stroke.color);
+        for i in -count..=count {
+            let t = center + v * (i as f32 * (half - 4.) / count as f32);
+            self.p.line_segment([t, t - v * 5. - v.rot90() * 6.], hatch);
         }
     }
 
@@ -65,20 +69,18 @@ impl Symbols<'_> {
         let foot = at + normal * 20. * self.scale;
         let edge = normal.rot90() * 12. * self.scale;
         self.p.line(vec![foot - edge, at, foot + edge], self.stroke);
-        self.rail(foot, normal.rot90(), 19., true);
+        self.rail(foot, normal.rot90(), 19.);
     }
 
-    pub fn carriage(&self, at: Pos2, dir: Vec2, fixed: bool) {
+    pub fn carriage(&self, at: Pos2, dir: Vec2, grounded: bool) {
         let x = dir * (30. * self.scale);
         let y = dir.rot90() * (16. * self.scale);
         self.p.add(egui::Shape::closed_line(
             vec![at - x - y, at + x - y, at + x + y, at - x + y],
             self.stroke,
         ));
-        let gap = -dir.rot90() * (20. * self.scale);
-        self.rail(at + gap, dir, 60., fixed);
-        if !fixed {
-            self.rail(at - gap, dir, 60., false);
+        if grounded {
+            self.rail(at - dir.rot90() * (20. * self.scale), dir, 60.);
         }
     }
 

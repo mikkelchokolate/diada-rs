@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "data": {
+    "pairs": [
+      {"name":"O","kind":"Revolute","links":["0","1"],"xy":[0,0]},
+      {"name":"A","kind":"Revolute","links":["1","2"],"xy":[101.4,175.629952]},
+      {"name":"B","kind":"Prismatic","links":["2","3"],"xy":[324.03,80]},
+      {"name":"C","kind":"Revolute","links":["3","0"],"xy":[324.03,80]}
+    ],
+    "ground": "0",
+    "drivers": ["1"],
+    "positions": 72,
+    "motion": {
+      "1": {"rotational":true,"rate":"1","acceleration":"0","step":"5"}
+    },
+    "groups": [["3","2"]],
+    "values": [
+      [{"X":"O"},"0"],
+      [{"Y":"O"},"0"],
+      [{"X":"C"},"324.03"],
+      [{"Y":"C"},"80"],
+      [{"Length":"1"},"202.8"],
+      [{"Start":["1",true]},"60"],
+      [{"Offset":"2"},"0"],
+      [{"Offset":"3"},"0"]
+    ],
+    "forces": false,
+    "extras": []
+  }
+}

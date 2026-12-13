@@ -4,6 +4,8 @@ use symbols::Symbols;
 
 const AXIS: Color32 = Color32::from_rgb(147, 161, 171);
 const ORANGE: Color32 = Color32::from_rgb(178, 70, 21);
+const PIN_RADIUS: f32 = 7.;
+const POINT_RADIUS: f32 = 3.6;
 
 impl Scene {
     fn rotation(&mut self, p: &Painter, pivot: Pos2, angle: f64, reversed: bool) {
@@ -27,7 +29,7 @@ impl Scene {
         }
     }
 
-    fn support(&mut self, p: &Painter, center: Pos2) {
+    fn support(&mut self, p: &Painter, center: Pos2, sleeve_axis: Option<Vec2>) {
         let mut direction = Vec2::ZERO;
         for &(a, b, _) in &self.bodies {
             if center.distance(a) < 0.1 {
@@ -36,7 +38,9 @@ impl Scene {
                 direction += (a - b).normalized();
             }
         }
-        let normal = if direction.x.abs() > direction.y.abs() {
+        let normal = if let Some(axis) = sleeve_axis {
+            -axis.rot90() * axis.x.signum()
+        } else if direction.x.abs() > direction.y.abs() {
             -Vec2::X * direction.x.signum()
         } else if direction.y > 0. {
             -Vec2::Y
@@ -49,27 +53,20 @@ impl Scene {
             scale: 1.,
         }
         .support(center, normal);
-        let size = if normal.x == 0. {
-            vec2(43., 28.)
-        } else {
-            vec2(28., 43.)
-        };
+        let size = normal.abs() * 28. + normal.rot90().abs() * 43.;
         self.block(center + normal * 14., size);
     }
 
-    fn carriage(&mut self, p: &Painter, center: Pos2, u: Vec2, fixed: bool, color: Color32) {
+    fn carriage(&mut self, p: &Painter, center: Pos2, u: Vec2, grounded: bool, color: Color32) {
         Symbols {
             p,
             stroke: Stroke::new(1.8, color),
             scale: 1.,
         }
-        .carriage(center, u, fixed);
-        let n = -u.rot90();
-        let rail = center + n * 20.;
-        self.line(rail - u * 60., rail + u * 60., 8.);
-        if !fixed {
-            let other = center - n * 20.;
-            self.line(other - u * 60., other + u * 60., 3.);
+        .carriage(center, u, grounded);
+        if grounded {
+            let rail = center - u.rot90() * 20.;
+            self.line(rail - u * 60., rail + u * 60., 8.);
         }
         self.line(center - u * 28., center + u * 28., 16.);
     }
@@ -239,6 +236,83 @@ impl Scene {
         self.obstacles
             .push(Obstacle::Box(Rect::from_center_size(center, size)));
     }
+    fn arm_angle(&mut self, p: &Painter, [a, b, d]: [Pos2; 3], key: Key, value: &str) {
+        let Some(degrees) = number(value) else { return };
+        let radius = (a.distance(b).min(a.distance(d)) * 0.32).min(26.);
+        if radius < 12. {
+            return;
+        }
+        let sweep = degrees % 360.;
+        let start = -f64::from((b - a).angle()).to_degrees();
+        let middle = symbols::axis(start + sweep * 0.5);
+        let (points, anchor) = if sweep.abs() == 90. {
+            let ab = (b - a).normalized() * (radius * 0.65);
+            let ad = (d - a).normalized() * (radius * 0.65);
+            let corner = a + ab + ad;
+            (vec![a + ab, corner, a + ad], corner)
+        } else {
+            let steps = (sweep.abs() / 10.).ceil() as usize;
+            let points = (0..=steps)
+                .map(|i| a + symbols::axis(start + sweep * i as f64 / steps.max(1) as f64) * radius)
+                .collect();
+            (points, a + middle * radius)
+        };
+        if points.len() > 1 {
+            for segment in points.windows(2) {
+                self.line(segment[0], segment[1], 1.);
+            }
+            p.line(points, Stroke::new(1.4, TEAL));
+        }
+        let offset = if sweep.abs() < 15. {
+            middle.rot90()
+        } else {
+            middle
+        };
+        self.label(
+            p,
+            format!("{}°", short(value)),
+            Some(key),
+            anchor,
+            offset * 31.,
+            TEAL,
+        );
+    }
+
+    fn marker_radius(&self, at: Pos2) -> f32 {
+        self.markers
+            .iter()
+            .filter(|(center, _)| center.distance(at) < 0.5)
+            .map(|&(_, radius)| radius)
+            .fold(0., f32::max)
+    }
+
+    fn point(&mut self, p: &Painter, at: Pos2, color: Color32) {
+        p.circle_filled(at, POINT_RADIUS, color);
+        self.markers.push((at, POINT_RADIUS));
+        self.block(at, Vec2::splat(9.));
+    }
+
+    fn force(&mut self, p: &Painter, rect: Rect, at: Pos2, angle: f64, name: String) {
+        let mut radius = self.marker_radius(at);
+        if radius == 0. {
+            self.point(p, at, ORANGE);
+            radius = POINT_RADIUS;
+        }
+        let u = vec2(angle.cos() as f32, -angle.sin() as f32);
+        let toward = rect.shrink(5.).contains(at - u * 65.);
+        let outward = if toward { -u } else { u };
+        let contact = at + outward * radius;
+        let label = at + outward * 65.;
+        let (start, end) = if toward {
+            (label, contact)
+        } else {
+            (contact, label)
+        };
+        symbols::arrow(p, start, end, Stroke::new(2., ORANGE));
+        self.line(start, end, 3.);
+        self.label(p, name, None, label, vec2(-6., -16.), ORANGE);
+    }
+
     fn label(
         &mut self,
         p: &Painter,
@@ -247,7 +321,7 @@ impl Scene {
         anchor: Pos2,
         offset: Vec2,
         color: Color32,
-    ) {
+    ) -> &mut Request {
         let size = p
             .layout_no_wrap(text.clone(), FontId::proportional(15.), color)
             .size()
@@ -263,14 +337,45 @@ impl Scene {
             preferred: Rect::from_center_size(anchor + offset, size),
             priority: if key.is_some() { 2 } else { 3 },
             force_leader: false,
-            leader_gap: 5.,
+            leader_gap: 0.,
+            leader_inset: if key.is_some() { 5. } else { 0. },
         };
-        self.labels.push(Label {
+        let label = Label {
             text,
             key,
             request,
             color,
-        });
+        };
+        &mut self.labels.push_mut(label).request
+    }
+
+    fn label_request(&self, label: &Label) -> Request {
+        let mut r = label.request.clone();
+        r.leader_gap = self.marker_radius(r.anchor);
+        let clear = |point| {
+            self.markers
+                .iter()
+                .all(|(at, radius)| at.distance(point) >= radius + 8.)
+        };
+        if let Some(Key::Length(link)) = &label.key
+            && !clear(r.anchor)
+            && let Some((a, b, _)) = self
+                .bodies
+                .iter()
+                .find(|(a, b, name)| name == link && a.lerp(*b, 0.5).distance(r.anchor) < 0.5)
+            && a.distance(*b) > 60.
+        {
+            let shift = (*b - *a).normalized() * (a.distance(*b) * 0.2).min(48.);
+            let mut candidates = [r.anchor - shift, r.anchor + shift]
+                .into_iter()
+                .filter(|&point| clear(point));
+            if let Some(first) = candidates.next() {
+                r.anchor = first;
+                r.alternate_anchors.extend(candidates);
+                r.leader_gap = 0.;
+            }
+        }
+        r
     }
 }
 impl Editor {
@@ -442,17 +547,28 @@ impl Editor {
             if candidates {
                 continue;
             }
-            let joints = d
+            let mut joints = d
                 .pairs
                 .iter()
                 .filter(|j| j.has(&l) && j.kind == PairKind::Revolute && used.insert(&j.name))
                 .filter_map(|j| Some((j, view(j.xy?))))
                 .collect::<Vec<_>>();
+            if joints.len() > 2 {
+                let base = resolve::primary(d, &l, self.review.pose.as_ref());
+                joints
+                    .sort_by_key(|(j, _)| base.iter().position(|p| p.name == j.name).unwrap_or(2));
+            }
             let active = d.drivers.contains(&l);
             let selected = match &self.selected {
                 Some(
                     Selected::Link(k)
-                    | Selected::Parameter(Key::Length(k) | Key::Offset(k) | Key::Start(k, _)),
+                    | Selected::Parameter(
+                        Key::Length(k)
+                        | Key::Offset(k)
+                        | Key::Start(k, _)
+                        | Key::Angle(k, _)
+                        | Key::Radius(k, _),
+                    ),
                 ) => *k == l,
                 Some(Selected::Joint(i)) => d.pairs.get(*i).is_some_and(|q| q.has(&l)),
                 _ => false,
@@ -502,26 +618,45 @@ impl Editor {
                 scene.label(p, l.clone(), None, mid, -n * 20., color);
                 for (j, pt) in joints.iter().skip(2) {
                     for end in [a, b] {
+                        if selected && aim.is_none() {
+                            p.line_segment([end, *pt], Stroke::new(6., PALE));
+                        }
                         p.line_segment([end, *pt], Stroke::new(1.6, color));
                         scene.line(end, *pt, 2.);
                         scene.bodies.push((end, *pt, l.clone()));
                     }
+                    if !dimensions {
+                        continue;
+                    }
                     let k = Key::Radius(l.clone(), j.name.clone());
-                    if dimensions && let Some(s) = d.values.get(&k) {
+                    if let Some(s) = self.review.value(d, &k) {
+                        let normal = (*pt - a).normalized().rot90();
+                        let away = if (b - a).dot(normal) > 0. {
+                            -normal
+                        } else {
+                            normal
+                        };
                         scene.label(
                             p,
-                            format!("{} мм", s.replace('.', ",")),
+                            format!("{} мм", short(s)),
                             Some(k),
-                            *pt,
-                            vec2(0., -48.),
+                            a.lerp(*pt, 0.5),
+                            away * 42.,
                             TEAL,
                         );
+                    }
+                    let k = Key::Angle(l.clone(), j.name.clone());
+                    if self.review.pose.is_some()
+                        && let Some(s) = self.review.value(d, &k)
+                    {
+                        scene.arm_angle(p, [a, b, *pt], k, s);
                     }
                 }
             }
         }
 
         let mut guides = BTreeSet::new();
+        let mut sleeves = Vec::new();
         for guide in d
             .pairs
             .iter()
@@ -546,7 +681,8 @@ impl Editor {
                 });
             let angle_key = Key::Guide(guide.name.clone());
             let angle = self.review.value(d, &angle_key).and_then(number);
-            let theta = if guide.has(&d.ground) {
+            let grounded = guide.has(&d.ground);
+            let theta = if grounded {
                 angle.unwrap_or_default().to_radians()
             } else {
                 self.review
@@ -573,11 +709,10 @@ impl Editor {
                 .map(|(link, _)| d.motion_for(link, false));
             let movement = driver.as_ref().and_then(crate::analysis::Motion::reversed);
             let direction = if movement == Some(true) { -u } else { u };
-            let arrow = (guide.has(&d.ground)
-                && angle.is_some()
-                && (self.tool != Tool::Drive || movement.is_some()))
-            .then(|| scene.arrow_start(rect, center, direction));
-            if guide.has(&d.ground)
+            let arrow =
+                (grounded && angle.is_some() && (self.tool != Tool::Drive || movement.is_some()))
+                    .then(|| scene.arrow_start(rect, center, direction));
+            if grounded
                 && matches!(self.tool, Tool::Slider | Tool::Select | Tool::Drive)
                 && let (Some((l, _)), Some(mouse)) = (candidate, mouse)
             {
@@ -613,6 +748,7 @@ impl Editor {
                     scene.line(reference, center, 1.);
                     if rect.contains(reference) {
                         p.circle_filled(reference, 2.5, MUTED);
+                        scene.markers.push((reference, 2.5));
                         scene.block(reference, Vec2::splat(7.));
                         scene.label(
                             p,
@@ -636,19 +772,31 @@ impl Editor {
                 p,
                 center,
                 u,
-                guide.has(&d.ground),
+                grounded,
                 if hovered || driver.is_some() {
                     TEAL
                 } else {
                     INK
                 },
             );
-            if let Some((l, _)) = candidate {
+            let sleeve = self.review.pose.as_ref().and_then(|m| {
+                let g = m.groups.iter().find(|g| {
+                    g.kind == GroupKind::Dyad
+                        && g.input_type == b'3'
+                        && g.more
+                            .is_some_and(|id| m.pairs[id.0].name.display() == guide.name)
+                })?;
+                Some(m.links[g.link_a.0].name.display())
+            });
+            if sleeve.is_some() {
+                sleeves.push((center, u));
+            }
+            if let Some(l) = sleeve.as_ref().or_else(|| candidate.map(|(l, _)| l)) {
                 scene
                     .bodies
                     .push((center - u * 29., center + u * 29., l.clone()));
-                if guide.has(&d.ground) && numbered.insert(l.clone()) {
-                    scene.label(
+                if (grounded || sleeve.is_some()) && numbered.insert(l.clone()) {
+                    let label = scene.label(
                         p,
                         l.clone(),
                         None,
@@ -656,8 +804,13 @@ impl Editor {
                         -n * 14.,
                         INK,
                     );
+                    label.alternate_anchors = vec![
+                        center - u * 23. - n * 16.,
+                        center - u * 30.,
+                        center + u * 30.,
+                    ];
                 }
-                if guide.has(&d.ground) && pin.distance(center) > 4. && dimensions {
+                if grounded && pin.distance(center) > 4. && dimensions {
                     let key = Key::Offset(l.clone());
                     let value = self.review.value(d, &key);
                     scene.label(
@@ -678,8 +831,9 @@ impl Editor {
                     );
                 }
             }
-            scene.label(p, guide.name.clone(), None, center + n * 20., n * 23., INK);
-            if dimensions && guide.has(&d.ground) {
+            let edge = center + n * if grounded { 20. } else { 16. };
+            scene.label(p, guide.name.clone(), None, edge, n * 23., INK);
+            if dimensions && grounded {
                 let k = if angle.is_some() && n.x.abs() < 1e-6 {
                     Some(Key::Y(guide.name.clone()))
                 } else if angle.is_some() && n.y.abs() < 1e-6 {
@@ -713,14 +867,15 @@ impl Editor {
                 } else {
                     let text =
                         angle.map_or_else(|| "?°".into(), |x| format!("{}°", short(&decimal(x))));
-                    scene.label(
+                    let label = scene.label(
                         p,
                         text,
                         Some(angle_key),
-                        center - n * 17. + u * 18.,
+                        edge + u * 48.,
                         -n * 30.,
                         if angle.is_some() { TEAL } else { WARN },
                     );
+                    label.alternate_anchors.push(edge - u * 48.);
                 }
             }
         }
@@ -792,7 +947,11 @@ impl Editor {
                 .flatten()
                 .any(|k| d.pairs.get(k).is_some_and(|q| q.name == j.name));
             if fixed {
-                scene.support(p, a);
+                let axis = sleeves
+                    .iter()
+                    .find(|(at, _)| at.distance(a) < 0.1)
+                    .map(|(_, u)| *u);
+                scene.support(p, a, axis);
             }
             if active {
                 p.circle_filled(a, 13., PALE);
@@ -804,7 +963,8 @@ impl Editor {
             } else {
                 INK
             };
-            p.circle(a, 7., Color32::WHITE, Stroke::new(2., color));
+            p.circle(a, PIN_RADIUS, Color32::WHITE, Stroke::new(2., color));
+            scene.markers.push((a, PIN_RADIUS));
             if active || j.loose() {
                 p.circle_filled(a, 2.7, color);
             }
@@ -817,6 +977,7 @@ impl Editor {
             scene.label(p, j.name.clone(), None, a, offset, color);
         }
         if let Some(pose) = &self.review.pose {
+            let mut forces = Vec::new();
             for (index, q) in pose.pairs.iter().enumerate() {
                 let col = match q.kind {
                     PairKind::Point => TEAL,
@@ -833,26 +994,18 @@ impl Editor {
                 }
                 let xy = view(q.state.display_xy().map(|x| x * 1000.));
                 if q.kind == PairKind::ForcePoint && !q.state.rx.is_zero() {
-                    let phi = q.state.ry.load_extended().to_display_f64();
-                    let u = vec2(phi.cos() as f32, -phi.sin() as f32);
-                    let (a, b) = if rect.shrink(5.).contains(xy - u * 65.) {
-                        (xy - u * 65., xy - u * 9.)
-                    } else {
-                        (xy + u * 9., xy + u * 65.)
-                    };
-                    symbols::arrow(p, a, b, Stroke::new(2., col));
-                    scene.line(a, b, 3.);
-                    let outside = if a.distance(xy) > b.distance(xy) {
-                        a
-                    } else {
-                        b
-                    };
-                    scene.label(p, q.name.display(), None, outside, vec2(-6., -16.), col);
+                    forces.push((
+                        xy,
+                        q.state.ry.load_extended().to_display_f64(),
+                        q.name.display(),
+                    ));
                 } else {
-                    p.circle_filled(xy, 3.6, col);
-                    scene.block(xy, Vec2::splat(9.));
+                    scene.point(p, xy, col);
                     scene.label(p, q.name.display(), None, xy, vec2(15., 14.), col);
                 }
+            }
+            for (at, angle, name) in forces {
+                scene.force(p, rect, at, angle, name);
             }
         }
         if self.tool == Tool::Drive {
@@ -878,7 +1031,7 @@ impl Editor {
         let reqs = scene
             .labels
             .iter()
-            .map(|l| l.request.clone())
+            .map(|l| scene.label_request(l))
             .collect::<Vec<_>>();
         let key = label_layout::CacheKey::new(
             clip,
@@ -893,14 +1046,14 @@ impl Editor {
         });
         for (l, place) in scene.labels.iter().zip(&positions) {
             let r = place.rect;
-            if let Some(line) = place.leader {
-                p.line(line.to_vec(), Stroke::new(1., MUTED));
-            }
             if let Some(k) = &l.key {
                 let active = mouse.is_some_and(|x| r.contains(x))
                     || self.selected == Some(Selected::Parameter(k.clone()));
                 p.rect_filled(r, 2., if active { PALE } else { Color32::WHITE });
                 scene.hits.push((r, k.clone()));
+            }
+            if let Some(line) = place.leader {
+                symbols::leader(p, line, Stroke::new(1., MUTED));
             }
             p.text(
                 r.center(),

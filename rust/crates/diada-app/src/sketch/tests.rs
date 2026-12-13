@@ -689,6 +689,44 @@ fn reversing_a_rough_slider_leaves_unspecified_values_unknown() {
 }
 
 #[test]
+fn both_arms_of_a_rigid_lever_keep_the_entered_angle_for_a_full_turn() {
+    use crate::analysis::{SeriesKind, calculate, config};
+    let mut editor = super::Editor::open_example("lever-right-angle.diada");
+    let angle = Key::Angle("2".into(), "D".into());
+    assert_eq!(editor.draft.value(&angle), 90.);
+    for degrees in [90., 60., -90.] {
+        editor.draft.edit_value(&angle, &degrees.to_string());
+        editor.refresh();
+        assert!(editor.can_calculate(), "{}", editor.status());
+        let (doc, inputs) = editor.committed().unwrap();
+        let series = calculate(
+            doc.mechanism,
+            config(&inputs, 72, false).unwrap(),
+            SeriesKind::Analysis,
+        );
+        assert_eq!(series.frames.len(), 72);
+        let mut initial = None;
+        for frame in series.frames {
+            let m = frame.unwrap().mechanism;
+            let [a, b, d] = ["A", "B", "D"].map(|name| {
+                m.pairs
+                    .iter()
+                    .find(|p| p.name.display() == name)
+                    .unwrap()
+                    .state
+                    .display_xy()
+            });
+            let delta = bearing(a, d) - bearing(a, b) - degrees;
+            let error = (delta + 180.).rem_euclid(360.) - 180.;
+            assert!(error.abs() < 1e-4, "angle error {error}°");
+            assert!((error - *initial.get_or_insert(error)).abs() < 1e-8);
+            assert!((distance(a, b) - 0.2).abs() < 1e-7);
+            assert!((distance(a, d) - 0.1).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
 fn the_three_slider_examples_have_equivalent_motion_for_a_full_turn() {
     use crate::analysis::{SeriesKind, calculate, config};
     let trajectory = |file: &str| {

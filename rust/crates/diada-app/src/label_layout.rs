@@ -29,6 +29,7 @@ pub struct Request {
     pub force_leader: bool,
     /// Joint labels leave room around a glyph; shaft labels start on the shaft.
     pub leader_gap: f32,
+    pub leader_inset: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +84,7 @@ impl CacheKey {
                 u32::from(request.force_leader),
                 request.alternate_anchors.len() as u32,
                 request.leader_gap.to_bits(),
+                request.leader_inset.to_bits(),
             ]);
             for anchor in &request.alternate_anchors {
                 geometry.extend(point(*anchor));
@@ -229,26 +231,12 @@ fn place(clip: Rect, obstacles: &[Obstacle], occupied: &[Rect], request: &Reques
         if limit.is_some_and(|old| primary_lower_bound == old.0 && secondary_lower_bound >= old.1) {
             return None;
         }
-        let target = nearest(anchor, rect);
-        let delta = target - anchor;
-        let leader = (request.force_leader || near > 24.0).then(|| {
-            let gap = if request.leader_gap.is_finite() {
-                request.leader_gap.max(0.0)
-            } else {
-                7.0
-            };
-            let start = anchor + delta.normalized() * delta.length().min(gap);
-            let mut route = [start, target, target];
-            if route_text_hits(route, occupied) > 0 {
-                for bend in [Pos2::new(start.x, target.y), Pos2::new(target.x, start.y)] {
-                    let alternative = [start, bend, target];
-                    if route_text_hits(alternative, occupied) < route_text_hits(route, occupied) {
-                        route = alternative;
-                    }
-                }
-            }
-            route
-        });
+        let target = nearest(
+            anchor,
+            rect.shrink(request.leader_inset.min(size.min_elem() * 0.5)),
+        );
+        let leader = (request.force_leader || anchor.distance(target) > 24.0)
+            .then(|| leader_route(anchor, target, request.leader_gap, occupied));
         let label_leader_hits = leader
             .map(|route| route_text_hits(route, occupied))
             .unwrap_or(0);
@@ -258,22 +246,8 @@ fn place(clip: Rect, obstacles: &[Obstacle], occupied: &[Rect], request: &Reques
         }) {
             return None;
         }
-        let leader_hits = leader
-            .map(|route| {
-                obstacles
-                    .iter()
-                    .filter(|obstacle| {
-                        route.windows(2).any(|p| match obstacle {
-                            Obstacle::Segment { a: c, b: d, .. } => {
-                                segments_cross(p[0], p[1], *c, *d)
-                            }
-                            Obstacle::Box(bounds) => segment_intersects(p[0], p[1], *bounds),
-                        })
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        let score = (primary, secondary_lower_bound + leader_hits as f32 * 18.0);
+        let penalty = leader.map_or(0., |route| leader_penalty(route, obstacles));
+        let score = (primary, secondary_lower_bound + penalty);
         Some((
             score,
             Placement {
@@ -326,6 +300,60 @@ fn update_best(best: &mut Option<((usize, f32), Placement)>, candidate: ((usize,
         *best = Some(candidate);
     }
 }
+fn leader_route(anchor: Pos2, target: Pos2, gap: f32, occupied: &[Rect]) -> [Pos2; 3] {
+    let start_toward = |to: Pos2| {
+        let delta = to - anchor;
+        anchor + delta.normalized() * gap.max(0.).min(delta.length())
+    };
+    let start = start_toward(target);
+    let mut route = [start, start.lerp(target, 0.5), target];
+    if route_text_hits(route, occupied) > 0 {
+        for bend in [Pos2::new(anchor.x, target.y), Pos2::new(target.x, anchor.y)] {
+            let start = start_toward(bend);
+            if start.distance(bend) < 8. || bend.distance(target) < 8. {
+                continue;
+            }
+            let alternative = [start, bend, target];
+            if route_text_hits(alternative, occupied) < route_text_hits(route, occupied) {
+                route = alternative;
+            }
+        }
+    }
+    route
+}
+
+fn leader_penalty(route: [Pos2; 3], obstacles: &[Obstacle]) -> f32 {
+    let [tip, bend, end] = route;
+    let bent = bend != tip.lerp(end, 0.5);
+    let shoulder = tip + (bend - tip).normalized() * 7.;
+    let mut penalty = if bent { 40. * 40. } else { 0. };
+    for obstacle in obstacles {
+        let hit = match *obstacle {
+            Obstacle::Box(bounds) => {
+                !bounds.contains(tip)
+                    && route
+                        .windows(2)
+                        .any(|p| segment_intersects(p[0], p[1], bounds))
+            }
+            Obstacle::Segment { a, b, .. } => {
+                obstacle.intersects(Rect::from_center_size(shoulder, Vec2::splat(1.)))
+                    || if bent {
+                        segments_cross(tip, bend, a, b) || segments_cross(bend, end, a, b)
+                    } else {
+                        segments_cross(tip, end, a, b)
+                    }
+            }
+        };
+        if hit {
+            penalty += match *obstacle {
+                Obstacle::Segment { clearance, .. } if clearance <= 1. => 12. * 12.,
+                _ => 36. * 36.,
+            };
+        }
+    }
+    penalty
+}
+
 fn route_text_hits(route: [Pos2; 3], occupied: &[Rect]) -> usize {
     let broad = [
         Rect::from_two_pos(route[0], route[1]),
@@ -404,6 +432,7 @@ mod tests {
             priority: 50,
             force_leader: false,
             leader_gap: 7.0,
+            leader_inset: 0.0,
         }
     }
     #[test]

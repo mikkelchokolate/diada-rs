@@ -158,6 +158,7 @@ impl Direction {
 struct Scene {
     labels: Vec<Label>,
     obstacles: Vec<Obstacle>,
+    markers: Vec<(Pos2, f32)>,
     hits: Vec<(Rect, Key)>,
     bodies: Vec<(Pos2, Pos2, String)>,
     slider_hit: Option<usize>,
@@ -463,7 +464,7 @@ impl Editor {
             }
             Tool::Link => "Начните цепь с шарнира, звена или новой опоры. Esc — выбор.",
             Tool::Select => {
-                "Щелчок по размеру — ввод числа. Alt и перетаскивание — изменить размеры звеньев."
+                "Чтобы изменить длины звеньев, зажмите Alt и перетащите кружок шарнира. Для точного ввода щёлкните по размеру."
             }
             Tool::Ground => "Укажите шарнир или поставьте новую опору на поле.",
             Tool::Slider if self.direction.pin.is_some() => {
@@ -655,10 +656,8 @@ impl Editor {
                     self.finish(i, Tool::Slider);
                 } else if let Some((bounds, key)) = hit {
                     self.escape();
-                    self.page = Page::Geometry;
-                    self.selected = Some(Selected::Parameter(key.clone()));
+                    self.focus_field(key.clone());
                     self.inline = Some((key, bounds));
-                    self.focus = true;
                 } else {
                     self.inline = None;
                     let world = self.snapped(ui, rect, pos);

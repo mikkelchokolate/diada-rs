@@ -644,6 +644,16 @@ impl Editor {
             ));
         } else if matches!(k, Key::Guide(_)) {
             response.on_hover_text("Угол от +X против часовой стрелки. При изменении угла здесь точка на оси остаётся на месте.");
+        } else if let Key::Angle(link, point) = &k
+            && let [a, b] =
+                resolve::primary(&self.draft, link, self.review.pose.as_ref()).as_slice()
+            && a.kind == PairKind::Revolute
+            && b.kind == PairKind::Revolute
+        {
+            response.on_hover_text(format!(
+                "От {0}{1} к {0}{point}. Положительный угол отсчитывается против часовой стрелки. При движении звена {link} угол сохраняется.",
+                a.name, b.name
+            ));
         } else if matches!(k, Key::Offset(_)) {
             response.on_hover_text(
                 "Смотрите вдоль стрелки. Справа от оси — плюс, слева — минус. На оси — ноль.",

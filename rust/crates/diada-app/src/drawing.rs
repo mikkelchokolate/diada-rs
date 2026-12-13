@@ -1736,6 +1736,7 @@ impl LabelPlacement {
             priority,
             force_leader: false,
             leader_gap: 7.0,
+            leader_inset: 0.0,
         });
         self.labels.push(QueuedLabel {
             galley,
@@ -1800,6 +1801,7 @@ impl LabelPlacement {
             priority,
             force_leader: false,
             leader_gap: 0.0,
+            leader_inset: 0.0,
         });
         self.labels.push(QueuedLabel {
             galley,
@@ -1825,6 +1827,7 @@ impl LabelPlacement {
             priority: 180,
             force_leader: false,
             leader_gap: 7.0,
+            leader_inset: 0.0,
         });
         self.labels.push(QueuedLabel {
             galley,

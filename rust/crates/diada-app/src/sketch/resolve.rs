@@ -33,7 +33,7 @@ struct Guide {
     link: String,
     input: bool,
 }
-fn primary<'a>(d: &'a Draft, l: &str, m: Option<&Mechanism>) -> Vec<&'a Joint> {
+pub(super) fn primary<'a>(d: &'a Draft, l: &str, m: Option<&Mechanism>) -> Vec<&'a Joint> {
     if let Some(model) = m
         && let Some(link) = model.links.iter().find(|q| q.name.display() == l)
     {
