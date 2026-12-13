@@ -14,7 +14,7 @@ pub(super) struct Camera {
     labels: label_layout::Cache,
 }
 impl Camera {
-    fn init(&mut self, rect: Rect, d: &Draft, review: &Review) {
+    fn init(&mut self, rect: Rect, d: &Draft, review: &Review, dimensions: bool) {
         if self.scale > 0. && (self.size - rect.size()).length_sq() < 16. * 16. {
             return;
         }
@@ -44,6 +44,23 @@ impl Camera {
                 max[k] = max[k].max(p[k]);
             }
         }
+        if dimensions && min[0].is_finite() {
+            let extent = distance(min, max);
+            for guide in d
+                .pairs
+                .iter()
+                .filter(|q| q.kind == PairKind::Prismatic && q.has(&d.ground))
+            {
+                if let Some(point) = review.point(d, &guide.name)
+                    && distance(point, min).min(distance(point, max)) <= extent * 2.
+                {
+                    for k in 0..2 {
+                        min[k] = min[k].min(point[k]);
+                        max[k] = max[k].max(point[k]);
+                    }
+                }
+            }
+        }
         let default = (rect.width() / 650.).clamp(0.7, 1.8);
         if !min[0].is_finite() {
             self.scale = default;
@@ -65,10 +82,11 @@ impl Camera {
                     .unwrap_or_default();
                 let (sin, cos) = angle.to_radians().sin_cos();
                 let k = usize::from(sin.abs() > cos.abs());
-                if (xy[k] - max[k]).abs() < 1e-5 {
+                let tolerance = 1e-5 + xy[k].abs() * f32::EPSILON as f64;
+                if (xy[k] - max[k]).abs() < tolerance {
                     margin[1][k] = 125.;
                 }
-                if (xy[k] - min[k]).abs() < 1e-5 {
+                if (xy[k] - min[k]).abs() < tolerance {
                     margin[0][k] = 125.;
                 }
             }
@@ -120,13 +138,20 @@ struct Label {
     color: Color32,
 }
 struct Aim {
-    pin: usize,
+    pin: SliderPin,
     degrees: f64,
     target: Option<Pos2>,
 }
 impl Direction {
-    fn degrees(&self) -> Option<f64> {
-        number(&self.angle).filter(|x| x.abs() <= 36000.)
+    pub(super) fn invalid(&self) -> bool {
+        !self.angle.trim().is_empty() && self.degrees().is_none()
+    }
+    pub(super) fn degrees(&self) -> Option<f64> {
+        if self.angle.trim().is_empty() {
+            self.pointed
+        } else {
+            number(&self.angle).filter(|x| x.abs() <= 36000.)
+        }
     }
 }
 #[derive(Default)]
@@ -159,119 +184,199 @@ impl Editor {
             _ => None,
         }
     }
+    pub(super) fn preview_axis(&self) -> Option<Draft> {
+        let pin = self.direction.pin?.index()?;
+        let degrees = self.direction.degrees()?;
+        self.draft.slider_at(pin)?;
+        let mut preview = self.draft.clone();
+        preview.slider(pin, degrees, &self.review);
+        Some(preview)
+    }
     pub(super) fn set_axis(&mut self, i: usize, degrees: f64) {
         if !self.draft.accepts_slider(i) {
             return;
         }
-        let name = &self.draft.pairs[i].name;
-        let [x, y] = [Key::X(name.clone()), Key::Y(name.clone())]
-            .map(|key| self.review.value(&self.draft, &key).and_then(number));
-        self.draft.slider(i, degrees, x.zip(y).map(|(x, y)| [x, y]));
-        self.match_assemblies();
-        self.direction = None;
-        self.fit();
+        let changed = self.axis_angle(i) != Some(degrees);
+        self.draft.slider(i, degrees, &self.review);
+        if changed {
+            self.match_assemblies();
+        }
+        self.escape();
+        if self.draft.pairs[i].loose() {
+            self.selected = Some(Selected::Joint(i));
+            self.tool = Tool::Link;
+            self.tail = Some(i);
+        } else {
+            self.fit();
+        }
     }
-    fn finish(&mut self, i: usize, tool: Tool) {
+    fn apply_axis(&mut self, degrees: f64) {
+        match self.direction.pin {
+            None => self.direction.angle = decimal(degrees),
+            Some(SliderPin::Existing(i)) => self.set_axis(i, degrees),
+            Some(SliderPin::New(xy)) => {
+                let i = self.draft.add_free_pin(xy);
+                self.set_axis(i, degrees);
+            }
+        }
+    }
+    fn start_slider(&mut self, pin: SliderPin) {
+        let angle = std::mem::take(&mut self.direction.angle);
+        self.escape();
+        self.selected = pin.index().map(Selected::Joint);
+        self.tool = Tool::Slider;
+        self.page = Page::Geometry;
+        self.direction.pin = Some(pin);
+        self.direction.angle = angle;
+        self.direction.focus = true;
+        if let Some(degrees) = self.direction.degrees() {
+            self.apply_axis(degrees);
+        }
+    }
+    pub(super) fn finish(&mut self, i: usize, tool: Tool) {
         if self.draft.pairs[i].kind != PairKind::Revolute {
             return;
         }
-        match tool {
-            Tool::Ground => self.draft.fix(i),
-            Tool::Slider(_) if self.draft.accepts_slider(i) => {}
-            _ => return,
+        if tool == Tool::Slider && self.draft.accepts_slider(i) {
+            self.start_slider(SliderPin::Existing(i));
+        } else if tool == Tool::Ground {
+            self.draft.fix(i);
+            self.escape();
+            self.selected = Some(Selected::Joint(i));
+            self.tool = Tool::Ground;
+            self.page = Page::Geometry;
         }
-        self.selected = Some(Selected::Joint(i));
-        self.escape();
-        self.tool = tool;
-        self.page = Page::Geometry;
-        match tool {
-            Tool::Slider(Axis::Inclined) => {
-                self.direction = Some(Direction {
-                    pin: i,
-                    angle: String::new(),
-                    focus: true,
-                })
-            }
-            Tool::Slider(Axis::Horizontal) => self.set_axis(i, 0.),
-            Tool::Slider(Axis::Vertical) => self.set_axis(i, 90.),
-            _ => {}
+    }
+    pub(super) fn slider_pin(&self, i: usize) -> Option<usize> {
+        let pair = self.draft.pairs.get(i)?;
+        if pair.kind == PairKind::Prismatic && pair.has(&self.draft.ground) {
+            return self.draft.pairs.iter().position(|p| {
+                p.kind == PairKind::Revolute
+                    && pair
+                        .links
+                        .iter()
+                        .any(|l| *l != self.draft.ground && p.has(l))
+            });
         }
+        self.draft.accepts_slider(i).then_some(i)
     }
     pub(super) fn choose(&mut self, tool: Tool) {
         if self.tool == tool && tool != Tool::Link {
             self.escape();
             return;
         }
-        let target = self.tail.or_else(|| self.selected_joint()).and_then(|i| {
-            let pair = &self.draft.pairs[i];
-            if matches!(tool, Tool::Slider(_))
-                && pair.kind == PairKind::Prismatic
-                && pair.has(&self.draft.ground)
-            {
-                self.draft.pairs.iter().position(|p| {
-                    p.kind == PairKind::Revolute
-                        && pair
-                            .links
-                            .iter()
-                            .any(|l| *l != self.draft.ground && p.has(l))
-                })
-            } else {
-                Some(i)
-            }
-        });
-        if let Some(i) = target
-            && (tool == Tool::Ground && self.draft.pairs[i].loose()
-                || matches!(tool, Tool::Slider(_)) && self.draft.accepts_slider(i))
-        {
+        let selected = self.tail.or_else(|| self.selected_joint());
+        let target = match tool {
+            Tool::Slider => selected.and_then(|i| self.slider_pin(i)),
+            Tool::Ground => selected.filter(|&i| self.draft.pairs[i].loose()),
+            _ => None,
+        };
+        if let Some(i) = target {
             self.finish(i, tool);
             return;
         }
         self.escape();
         self.tool = tool;
+        self.direction.focus = tool == Tool::Slider;
+    }
+    pub(super) fn axis_angle(&self, pin: usize) -> Option<f64> {
+        let (j, _) = self.draft.slider_at(pin)?;
+        self.review
+            .value(&self.draft, &Key::Guide(self.draft.pairs[j].name.clone()))
+            .and_then(number)
+    }
+    fn direction_bar(&mut self, ui: &mut egui::Ui) {
+        let pin = self.direction.pin;
+        let original = pin
+            .and_then(SliderPin::index)
+            .and_then(|i| self.axis_angle(i));
+        let direction = &mut self.direction;
+        let full_cancel = ui.available_width() >= 610.;
+        let wide = ui.available_width() >= 500.;
+        ui.spacing_mut().item_spacing.x = if wide { 6. } else { 4. };
+        if wide {
+            let label = match pin {
+                Some(SliderPin::Existing(i)) => format!("Ползун {}", self.draft.pairs[i].name),
+                Some(SliderPin::New(_)) => "Новый ползун".into(),
+                None => "Место ползуна".into(),
+            };
+            ui.label(RichText::new(label).strong().color(TEAL));
+            ui.separator();
+        }
+        ui.label("Угол от X");
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut direction.angle)
+                .hint_text(direction.pointed.or(original).map_or_else(
+                    || if pin.is_some() { "0" } else { "—" }.into(),
+                    |a| short(&decimal(a)),
+                ))
+                .desired_width(if wide { 72. } else { 56. })
+                .char_limit(16),
+        );
+        if direction.focus {
+            field.request_focus();
+            direction.focus = false;
+        }
+        let empty = direction.angle.trim().is_empty();
+        let angle = if empty {
+            pin.map(|_| direction.pointed.or(original).unwrap_or(0.))
+        } else {
+            direction.degrees()
+        };
+        ui.colored_label(if empty || angle.is_some() { INK } else { RED }, "°");
+        let mut commit = None;
+        for (text, value) in [("0°", 0.), ("90°", 90.)] {
+            if ui.button(text).clicked() {
+                commit = Some(value);
+            }
+        }
+        if ui
+            .add_enabled(angle.is_some(), egui::Button::new("Развернуть"))
+            .on_hover_text("Повернуть положительное направление на 180°")
+            .clicked()
+        {
+            commit = angle.map(reversed_angle);
+        }
+        if pin.is_some()
+            && (ui
+                .add_enabled(
+                    angle.is_some(),
+                    egui::Button::new(RichText::new("Задать").color(Color32::WHITE)).fill(TEAL),
+                )
+                .clicked()
+                || field.lost_focus() && ui.input(|s| s.key_pressed(egui::Key::Enter)))
+        {
+            commit = angle;
+        }
+        if ui
+            .button(if full_cancel {
+                "Отменить ввод"
+            } else {
+                "×"
+            })
+            .on_hover_text("Отменить (Esc)")
+            .clicked()
+        {
+            self.escape();
+        } else if let Some(degrees) = commit {
+            self.apply_axis(degrees);
+        }
     }
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing = vec2(5., 6.);
+        ui.spacing_mut().interact_size.y = 24.;
         ui.horizontal(|ui| {
-            if let Some(direction) = &mut self.direction {
-                let i = direction.pin;
-                let name = &self.draft.pairs[i].name;
-                ui.label(RichText::new(format!("Ползун {name}")).strong().color(TEAL));
-                ui.separator();
-                ui.label("Угол от X");
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut direction.angle)
-                        .hint_text("угол")
-                        .desired_width(68.)
-                        .char_limit(16),
-                );
-                if direction.focus {
-                    field.request_focus();
-                    direction.focus = false;
-                }
-                let angle = direction.degrees();
-                if angle.is_none() && !direction.angle.is_empty() {
-                    ui.colored_label(RED, "±36000°");
-                } else {
-                    ui.label("°");
-                }
-                if (ui
-                    .add_enabled(angle.is_some(), egui::Button::new("Задать"))
-                    .clicked()
-                    || field.lost_focus() && ui.input(|s| s.key_pressed(egui::Key::Enter)))
-                    && let Some(angle) = angle
-                {
-                    self.set_axis(i, angle);
-                }
-                if ui.button("Отмена").clicked() {
-                    self.escape()
-                }
+            if self.tool == Tool::Slider {
+                self.direction_bar(ui);
                 return;
             }
             if ui.button("Вписать").clicked() {
                 self.fit();
             }
             ui.checkbox(&mut self.grid, "Сетка");
-            ui.checkbox(&mut self.dimensions, "Размеры");
+            if ui.checkbox(&mut self.dimensions, "Размеры").changed() {
+                self.fit();
+            }
             if !self.draft.pairs.is_empty() && (!self.can_calculate() || self.review.pose.is_none())
             {
                 ui.separator();
@@ -301,10 +406,10 @@ impl Editor {
                 "Щелчок по размеру — ввод числа. Alt и перетаскивание — изменить размеры звеньев."
             }
             Tool::Ground => "Укажите шарнир или поставьте новую опору на поле.",
-            Tool::Slider(_) if self.direction.is_some() => {
-                "Укажите вторую точку оси или введите угол от +X против часовой стрелки. Enter — задать, Esc — отменить."
+            Tool::Slider if self.direction.pin.is_some() => {
+                "Укажите направление оси или введите угол от +X. Enter — задать, Esc — отменить."
             }
-            Tool::Slider(_) => "Укажите свободный конец звена или шарнир существующего ползуна.",
+            Tool::Slider => "Укажите шарнир или место на поле. Угол можно ввести заранее.",
             Tool::Drive => "Выберите связанное со стойкой звено, чтобы сделать его ведущим.",
             Tool::Point => "Щёлкните на звене, чтобы поставить исследуемую точку.",
             Tool::Force => "Щёлкните на звене, затем задайте величину и направление силы справа.",
@@ -319,7 +424,8 @@ impl Editor {
         if rect.width() < 80. || rect.height() < 80. {
             return;
         }
-        self.camera.init(rect, &self.draft, &self.review);
+        self.camera
+            .init(rect, &self.draft, &self.review, self.dimensions);
         let mouse = response.hover_pos();
         if let Some(pos) = mouse {
             let scroll = ui.input(|s| s.smooth_scroll_delta.y);
@@ -332,7 +438,7 @@ impl Editor {
         if response.secondary_clicked() {
             self.escape()
         }
-        if self.direction.is_none() && response.drag_started_by(egui::PointerButton::Primary) {
+        if self.direction.pin.is_none() && response.drag_started_by(egui::PointerButton::Primary) {
             self.drag = ui
                 .input(|s| s.pointer.press_origin())
                 .and_then(|pos| self.closest(rect, pos));
@@ -340,6 +446,7 @@ impl Editor {
                 self.selected = Some(Selected::Joint(i));
                 self.tail = None;
                 self.tool = Tool::Select;
+                self.direction = Direction::default();
             }
         }
         if response.dragged() {
@@ -366,8 +473,17 @@ impl Editor {
         }
         let painter = ui.painter_at(rect);
         let aim = self.aim(ui, rect, mouse);
-        let mut scene = self.paint(&painter, rect, mouse, aim.as_ref());
-        if self.direction.is_some() {
+        let scene = self.paint(&painter, rect, mouse, aim.as_ref());
+        if self.direction.pin.is_some() {
+            let dir = &mut self.direction;
+            let pointed = aim
+                .as_ref()
+                .filter(|_| dir.angle.trim().is_empty())
+                .map(|aim| aim.degrees);
+            if dir.pointed != pointed {
+                dir.pointed = pointed;
+                ui.ctx().request_repaint();
+            }
             if mouse.is_some() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
@@ -375,7 +491,7 @@ impl Editor {
                 && response.clicked()
                 && aim.target.is_some()
             {
-                self.set_axis(aim.pin, aim.degrees);
+                self.apply_axis(aim.degrees);
             }
             return;
         }
@@ -460,11 +576,16 @@ impl Editor {
                 }
             }
             if response.clicked() {
-                if let Some((_, key)) = hit {
+                if self.tool == Tool::Select
+                    && response.double_clicked()
+                    && let Some(i) = scene.slider_hit
+                {
+                    self.finish(i, Tool::Slider);
+                } else if let Some((bounds, key)) = hit {
                     self.escape();
                     self.page = Page::Geometry;
                     self.selected = Some(Selected::Parameter(key.clone()));
-                    self.inline = Some(key);
+                    self.inline = Some((key, bounds));
                     self.focus = true;
                 } else {
                     self.inline = None;
@@ -473,12 +594,12 @@ impl Editor {
                 }
             }
         }
-        self.edit_label(ui, &mut scene);
+        self.edit_label(ui);
     }
     fn aim(&self, ui: &egui::Ui, rect: Rect, mouse: Option<Pos2>) -> Option<Aim> {
-        let direction = self.direction.as_ref()?;
-        let pin = direction.pin;
-        let pivot = self.draft.pairs.get(pin)?.xy?;
+        let direction = &self.direction;
+        let pin = direction.pin?;
+        let pivot = pin.position(&self.draft)?;
         let start = self.camera.screen(rect, pivot);
         let target = mouse.and_then(|m| {
             let t = self
@@ -488,7 +609,13 @@ impl Editor {
             (start.distance(self.camera.screen(rect, t)) > 4.).then_some(t)
         });
         let degrees = if direction.angle.trim().is_empty() {
-            bearing(pivot, target?)
+            match target {
+                Some(point) => (point[1] - pivot[1])
+                    .atan2(point[0] - pivot[0])
+                    .to_degrees(),
+                None if matches!(pin, SliderPin::New(_)) => 0.,
+                None => return None,
+            }
         } else {
             direction.degrees()?
         };
@@ -523,7 +650,13 @@ impl Editor {
             .map(|(i, _)| i)
     }
     fn click(&mut self, rect: Rect, hot: Option<usize>, body: Option<(String, Pos2)>, mut xy: XY) {
-        if self.draft.pairs.is_empty() {
+        if let Some(i) = hot
+            && matches!(self.tool, Tool::Ground | Tool::Slider)
+        {
+            self.finish(i, self.tool);
+            return;
+        }
+        if self.draft.pairs.is_empty() && matches!(self.tool, Tool::Ground | Tool::Link) {
             self.camera.center[0] -= xy[0];
             self.camera.center[1] -= xy[1];
             xy = [0., 0.];
@@ -581,8 +714,8 @@ impl Editor {
                     self.focus = true;
                 }
             }
-            Tool::Slider(_) | Tool::Ground if hot.is_some() => self.finish(hot.unwrap(), self.tool),
-            Tool::Slider(_) => {}
+            Tool::Slider if body.is_none() => self.start_slider(SliderPin::New(xy)),
+            Tool::Slider => {}
             Tool::Ground | Tool::Link => {
                 let i = if let Some(from) = self.tail {
                     if hot == Some(from) {
@@ -614,10 +747,8 @@ impl Editor {
             }
         }
     }
-    fn edit_label(&mut self, ui: &mut egui::Ui, scene: &mut Scene) {
-        let Some(k) = self.inline.clone() else { return };
-        let Some((rect, _)) = scene.hits.iter().find(|(_, key)| *key == k) else {
-            self.inline = None;
+    fn edit_label(&mut self, ui: &mut egui::Ui) {
+        let Some((k, rect)) = self.inline.clone() else {
             return;
         };
         let mut text = self.draft.values.get(&k).cloned().unwrap_or_default();

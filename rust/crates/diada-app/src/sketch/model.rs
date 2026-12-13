@@ -75,7 +75,7 @@ impl Key {
         match self {
             X(p) => format!("{p} · X"),
             Y(p) => format!("{p} · Y"),
-            Guide(p) => format!("{p} · угол направляющей"),
+            Guide(p) => format!("{p} · угол от X"),
             Length(l) => {
                 let mut names = d.pairs.iter().filter(|p| p.has(l)).map(|p| p.name.as_str());
                 match (names.next(), names.next(), names.next()) {
@@ -83,7 +83,15 @@ impl Key {
                     _ => format!("Длина звена {l}"),
                 }
             }
-            Offset(l) => format!("Смещение на звене {l}"),
+            Offset(l) => {
+                let pair = |kind| d.pairs.iter().find(|p| p.has(l) && p.kind == kind);
+                match (pair(PairKind::Revolute), pair(PairKind::Prismatic)) {
+                    (Some(pin), Some(axis)) => {
+                        format!("Смещение {} от оси {}", pin.name, axis.name)
+                    }
+                    _ => format!("Смещение на звене {l}"),
+                }
+            }
             Between(l) => format!("Угол направляющих {l}"),
             Start(l, true) => format!("Начальный угол {l}"),
             Start(l, false) => format!("Начальный ход {l}"),
@@ -161,6 +169,12 @@ pub fn bearing(a: XY, b: XY) -> f64 {
         .atan2(b[0] - a[0])
         .to_degrees()
         .rem_euclid(360.0)
+}
+pub fn reversed_angle(degrees: f64) -> f64 {
+    degrees.rem_euclid(360.) - 180.
+}
+pub fn opposite_axis(a: f64, b: f64) -> bool {
+    reversed_angle(b - a).abs() < 1e-8
 }
 impl Draft {
     pub fn edit_value(&mut self, k: &Key, text: &str) {
@@ -478,13 +492,56 @@ impl Draft {
         self.pairs.get(i).is_some_and(|p| {
             p.kind == PairKind::Revolute
                 && !p.has(&self.ground)
-                && (p.links.iter().filter(|s| !s.is_empty()).count() == 1
-                    || self.slider_at(i).is_some())
+                && (p.loose() || self.slider_at(i).is_some())
         })
     }
-    pub fn slider(&mut self, i: usize, degrees: f64, known: Option<XY>) {
+    pub fn add_free_pin(&mut self, xy: XY) -> usize {
+        let i = self.pairs.len();
+        let name = if i == 0 {
+            "A".into()
+        } else {
+            self.fresh_name()
+        };
+        self.pairs.push(Joint::new(&name, "", "", Some(xy)));
+        i
+    }
+    fn reverse_slider(&mut self, link: &str, offset: Option<f64>, review: &super::Review) {
+        for key in [Key::Offset(link.into()), Key::Start(link.into(), false)] {
+            let Some(raw) = self.values.get_mut(&key) else {
+                continue;
+            };
+            let Some(value) = number(raw) else { continue };
+            if value != 0. {
+                let magnitude = raw.trim().trim_start_matches(['+', '-', '−']);
+                *raw = if value > 0. {
+                    format!("-{magnitude}")
+                } else {
+                    magnitude.into()
+                };
+            }
+        }
+        // An offset slider measures local angles from BC₂, which does not reverse.
+        if offset != Some(0.) {
+            return;
+        }
+        for point in self.extras.iter().filter(|p| p.owner == link) {
+            let radius = Key::Radius(link.into(), point.name.clone());
+            if review.value(self, &radius).and_then(number) == Some(0.) {
+                continue;
+            }
+            let angle = Key::Angle(link.into(), point.name.clone());
+            if let Some(value) = self.values.get_mut(&angle)
+                && let Some(a) = number(value)
+            {
+                *value = decimal(reversed_angle(a));
+            }
+        }
+    }
+    pub fn slider(&mut self, i: usize, degrees: f64, review: &super::Review) {
+        let known = review.point(self, &self.pairs[i].name);
         let previous = self.slider_at(i);
-        let (j, link) = previous.clone().unwrap_or_else(|| {
+        let existing = previous.is_some();
+        let (j, link) = previous.unwrap_or_else(|| {
             let link = self.fresh_link();
             self.connect(i, &link);
             let mut p = Joint::new(&self.fresh_name(), &link, &self.ground, None);
@@ -495,7 +552,25 @@ impl Draft {
         });
         let name = self.pairs[j].name.clone();
         let keys = [Key::X(name.clone()), Key::Y(name.clone())];
-        let old_angle = self.value(&Key::Guide(name.clone())).to_radians();
+        let guide = Key::Guide(name);
+        let old = review.value(self, &guide).and_then(number);
+        if self.values.get(&guide).and_then(|s| number(s)) == Some(degrees) {
+            return;
+        }
+        let offset = review
+            .value(self, &Key::Offset(link.clone()))
+            .and_then(number);
+        self.values.insert(guide, decimal(degrees));
+        if let Some(angle) = old {
+            if opposite_axis(angle, degrees) {
+                self.reverse_slider(&link, offset, review);
+                return;
+            }
+            if (degrees - angle).rem_euclid(360.) == 0. {
+                return;
+            }
+        }
+        let old_angle = old.unwrap_or_default().to_radians();
         let old_cross = usize::from(old_angle.cos().abs() >= old_angle.sin().abs());
         let only_origin = self
             .values
@@ -506,9 +581,7 @@ impl Draft {
                 .values
                 .get(&keys[old_cross])
                 .is_none_or(|v| super::resolve::blank(v));
-        self.values
-            .insert(Key::Guide(name.clone()), decimal(degrees));
-        if previous.is_some() && known.is_none() && !only_origin {
+        if existing && known.is_none() && !only_origin {
             return;
         }
         let (sin, cos) = degrees.to_radians().sin_cos();
@@ -516,13 +589,13 @@ impl Draft {
         let across = usize::from(cos.abs() >= sin.abs());
         self.values.insert(keys[1 - across].clone(), "0".into());
         self.values.remove(&keys[across]);
-        let offset = self.value(&Key::Offset(link.clone()));
+        let offset = offset.unwrap_or_default();
         self.pairs[j].xy = known.or(self.pairs[i].xy).map(|[x, y]| {
             let mut foot = [0.; 2];
             foot[across] = (x * sin - y * cos - offset) / normal[across];
             foot
         });
-        if previous.is_some()
+        if existing
             && !only_origin
             && let Some(base) = self.pairs[j].xy
         {
@@ -549,7 +622,7 @@ impl Draft {
         let a = d.extend(o, None, [101.4, 175.63]);
         let b = d.extend(a, None, [324., 80.]);
         if slider {
-            d.slider(b, 0., None);
+            d.slider(b, 0., &super::Review::default());
             d.values.insert(Key::Y("C".into()), "80".into());
         } else {
             let c = d.extend(b, None, [375., 0.]);

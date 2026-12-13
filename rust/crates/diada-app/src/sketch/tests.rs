@@ -3,6 +3,15 @@ use crate::analysis::InputFields;
 use diada_core::*;
 use diada_io::*;
 
+impl super::Editor {
+    pub(crate) fn open_example(file: &str) -> Self {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../examples")
+            .join(file);
+        Self::open(&path).unwrap()
+    }
+}
+
 fn checked(d: &mut Draft) -> Review {
     let r = Review::check(d, "Test");
     assert!(r.ready.is_some(), "{:?}", r.errors);
@@ -18,7 +27,7 @@ fn three_clicks_and_a_slider_produce_a_real_mechanism() {
     let a = d.extend(o, None, [100., 170.]);
     let b = d.extend(a, None, [330., 80.]);
     assert!(Review::check(&mut d, "Test").ready.is_none());
-    d.slider(b, 0., None);
+    d.slider(b, 0., &Review::default());
     d.values.insert(Key::Length("1".into()), "202,8".into());
     d.values.insert(Key::Length("2".into()), "242.3".into());
     d.values.insert(Key::Start("1".into(), true), "60".into());
@@ -216,7 +225,7 @@ fn guides_can_be_drawn_and_rotated_through_a_known_pin() {
     d.values.insert(Key::Y("B".into()), "60".into());
     let pin = [260., 60.];
     for degrees in [30., 90., 135., -45., 13.75, 179.5, 270., 0.] {
-        d.slider(2, degrees, Some(pin));
+        d.slider(2, degrees, &Review::default());
         let r = checked(&mut d);
         assert!(r.pose.is_some(), "{degrees} {:?}", r.warning);
         assert_eq!(d.pairs.len(), 4);
@@ -240,7 +249,7 @@ fn a_new_inclined_slider_takes_its_intercept_from_data() {
     let o = d.add_anchor([0., 0.]);
     let a = d.extend(o, None, [60., 80.]);
     let b = d.extend(a, None, [321., 100.]);
-    d.slider(b, 45., None);
+    d.slider(b, 45., &Review::default());
     let r = Review::check(&mut d, "sketch");
     let (x, y) = (Key::X("C".into()), Key::Y("C".into()));
     assert!(r.value(&d, &x).is_none() || r.value(&d, &y).is_none());
@@ -402,14 +411,214 @@ fn rotating_an_imported_guide_keeps_the_pin_when_the_assembly_sign_changes() {
 #[test]
 fn rotating_a_rough_slider_does_not_lock_an_unknown_coordinate_to_zero() {
     let mut d = partial();
-    d.slider(2, 90., None);
+    d.slider(2, 90., &Review::default());
     let r = Review::check(&mut d, "Test");
     assert_eq!(r.value(&d, &Key::Y("C".into())), Some("0"));
     assert_eq!(r.value(&d, &Key::X("C".into())), None);
     assert_eq!(r.value(&d, &Key::X("B".into())), None);
-    d.slider(2, 20., None);
+    d.slider(2, 20., &Review::default());
     let r = Review::check(&mut d, "Test");
     assert_eq!(r.value(&d, &Key::X("C".into())), Some("0"));
     assert_eq!(r.value(&d, &Key::Y("C".into())), None);
     assert!(!d.values.contains_key(&Key::Y("C".into())));
+}
+
+#[test]
+fn reverse_guide_keeps_reference_and_pin_and_round_trips_signed_offsets() {
+    for driving in [false, true] {
+        let mut d = Draft::template(true);
+        let x = Key::X("C".into());
+        let y = Key::Y("C".into());
+        let offset = Key::Offset("3".into());
+        let start = Key::Start("3".into(), false);
+        d.values.insert(x.clone(), "42.25".into());
+        d.values.insert(offset.clone(), "17.25".into());
+        let initial = checked(&mut d);
+        let b = d.xy("B").unwrap();
+        if driving {
+            initial.change_driver(&mut d, "3");
+            d.drivers[0] = "3".into();
+            d.groups.clear();
+        }
+        let mut e = super::Editor::from_draft("Test".to_owned(), d, false);
+        let travel = e.draft.value(&start);
+        for (angle, sign) in [(-180., -1.), (0., 1.)] {
+            e.set_axis(2, angle);
+            e.refresh();
+            assert!(
+                e.can_calculate(),
+                "driver={driving} {angle}: {}",
+                e.status()
+            );
+            assert_eq!(e.draft.value(&x), 42.25);
+            assert_eq!(e.draft.value(&y), 80.);
+            assert_eq!(e.draft.value(&offset), sign * 17.25);
+            assert_eq!(e.draft.value(&start), sign * travel);
+            assert!(
+                distance(e.draft.xy("B").unwrap(), b) < 0.001,
+                "driver={driving} {:?}",
+                e.draft.xy("B")
+            );
+            let (doc, fields) = e.committed().unwrap();
+            let reloaded = load_dialogue(&doc.journal, "Test", &TpNumbers).unwrap();
+            assert_eq!(doc.mechanism, reloaded.mechanism);
+            let imported = Draft::import(&reloaded, &fields);
+            assert_eq!(imported.value(&offset), sign * 17.25);
+            let slider = doc
+                .mechanism
+                .links
+                .iter()
+                .position(|l| l.name.display() == "3")
+                .unwrap();
+            let magnitude = doc
+                .bindings
+                .iter()
+                .find(|b| b.path == FieldPath::LinkParameter(LinkId(slider)))
+                .unwrap();
+            assert_eq!(number(&magnitude.answer_text(&doc.journal)), Some(0.01725));
+        }
+    }
+}
+
+#[test]
+fn reverse_guide_preserves_attached_points_on_and_off_the_axis() {
+    for offset in ["0", "25"] {
+        let mut d = Draft::template(true);
+        d.values.insert(Key::Offset("3".into()), offset.into());
+        d.extras.push(Extra {
+            name: "D".into(),
+            kind: PairKind::Point,
+            owner: "3".into(),
+        });
+        d.edit_value(&Key::Radius("3".into(), "D".into()), "80");
+        d.edit_value(&Key::Angle("3".into(), "D".into()), "35");
+        let mut e = super::Editor::from_draft("Test".into(), d, false);
+        let position = |editor: &super::Editor| {
+            editor
+                .review
+                .pose
+                .as_ref()
+                .unwrap()
+                .pairs
+                .iter()
+                .find(|p| p.name.display() == "D")
+                .unwrap()
+                .state
+                .display_xy()
+        };
+        let initial = position(&e);
+        for angle in [180., 0.] {
+            e.set_axis(2, angle);
+            e.refresh();
+            assert!(e.can_calculate(), "{}", e.status());
+            assert!(
+                distance(initial, position(&e)) < 1e-6,
+                "offset {offset}, {angle}°"
+            );
+        }
+    }
+}
+
+#[test]
+fn reversing_a_slider_does_not_change_the_angles_of_loads_at_the_pin() {
+    let mut e = super::Editor::open_example("slider-horizontal.diada");
+    e.set_axis(2, 180.);
+    e.refresh();
+    assert!(e.can_calculate(), "{}", e.status());
+    for name in ["S3", "F3"] {
+        assert_eq!(e.draft.value(&Key::Angle("3".into(), name.into())), 0.);
+    }
+    assert_eq!(e.draft.value(&Key::Direction("F3".into())), 180.);
+}
+
+#[test]
+fn confirming_an_inferred_guide_angle_records_it_as_input() {
+    let mut d = partial();
+    let guide = Key::Guide("C".into());
+    d.values.remove(&guide);
+    d.paste_xy("B", "260;60\n100;-100").unwrap();
+    let mut e = super::Editor::from_draft("Test".into(), d, false);
+    assert_eq!(e.axis_angle(2), Some(45.));
+    assert!(!e.draft.values.contains_key(&guide));
+    e.set_axis(2, 45.);
+    e.refresh();
+    assert_eq!(e.draft.values[&guide], "45");
+    assert!(e.can_calculate(), "{}", e.status());
+}
+
+#[test]
+fn reversing_an_inferred_angle_preserves_the_supplied_reference_point() {
+    let mut d = partial();
+    d.values.remove(&Key::Guide("C".into()));
+    d.paste_xy("B", "260;60\n100;-100").unwrap();
+    let mut e = super::Editor::from_draft("Test".into(), d, false);
+    assert_eq!(e.axis_angle(2), Some(45.));
+    e.set_axis(2, -135.);
+    e.refresh();
+    assert_eq!(e.review.point(&e.draft, "C"), Some([100., -100.]));
+    assert_eq!(e.axis_angle(2), Some(-135.));
+    assert!(e.can_calculate(), "{}", e.status());
+}
+
+#[test]
+fn rotating_a_slider_keeps_the_computed_offset_as_a_computed_value() {
+    let mut d = partial();
+    let offset = Key::Offset("3".into());
+    d.values.remove(&offset);
+    d.paste_xy("B", "260;60\n0;80").unwrap();
+    let mut e = super::Editor::from_draft("Test".into(), d, false);
+    assert_eq!(e.review.value(&e.draft, &offset), Some("20"));
+    e.set_axis(2, 90.);
+    e.refresh();
+    assert!(!e.draft.values.contains_key(&offset));
+    assert_eq!(e.review.value(&e.draft, &offset), Some("20"));
+    assert!(e.can_calculate(), "{}", e.status());
+}
+
+#[test]
+fn reversing_a_rough_slider_leaves_unspecified_values_unknown() {
+    let mut d = partial();
+    d.values.remove(&Key::Offset("3".into()));
+    d.slider(2, -180., &Review::default());
+    assert!(!d.values.contains_key(&Key::Offset("3".into())));
+    assert!(!d.values.contains_key(&Key::Y("C".into())));
+    assert!(!d.values.contains_key(&Key::X("B".into())));
+    assert!(Review::check(&mut d, "Test").ready.is_none());
+}
+
+#[test]
+fn the_three_slider_examples_have_equivalent_motion_for_a_full_turn() {
+    use crate::analysis::{SeriesKind, calculate, config};
+    let trajectory = |file: &str| {
+        let e = super::Editor::open_example(file);
+        assert!(e.can_calculate(), "{file}: {}", e.status());
+        let (doc, mut inputs) = e.committed().unwrap();
+        inputs[0].step = "5".into();
+        let config = config(&inputs, 72, true).unwrap();
+        let series = calculate(doc.mechanism, config, SeriesKind::Analysis);
+        assert_eq!(series.frames.len(), 72);
+        series
+            .frames
+            .into_iter()
+            .map(|frame| {
+                let m = frame.unwrap().mechanism;
+                m.pairs
+                    .iter()
+                    .find(|q| q.name.display() == "B")
+                    .unwrap()
+                    .state
+                    .display_xy()
+            })
+            .collect::<Vec<_>>()
+    };
+    let horizontal = trajectory("slider-horizontal.diada");
+    let down = trajectory("slider-down.diada");
+    let offset = trajectory("slider-offset.diada");
+    let mut max_error_mm: f64 = 0.;
+    for (i, &[x, y]) in horizontal.iter().enumerate() {
+        assert!((y - 0.2).abs() < 1e-8);
+        let error = distance([x, y], offset[i]).max(distance([y, -x], down[i]));
+        max_error_mm = max_error_mm.max(error * 1000.);
+    }
+    assert!(max_error_mm < 0.001, "maximum deviation {max_error_mm} mm");
 }

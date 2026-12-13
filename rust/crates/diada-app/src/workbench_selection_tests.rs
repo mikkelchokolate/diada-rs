@@ -57,13 +57,17 @@ fn click(context: &egui::Context, app: &mut Workbench, point: egui::Pos2) -> egu
 }
 
 fn escape(context: &egui::Context, app: &mut Workbench) {
+    press_key(context, app, egui::Key::Escape);
+}
+
+fn press_key(context: &egui::Context, app: &mut Workbench, key: egui::Key) {
     for pressed in [true, false] {
         paint(
             context,
             app,
             vec![egui::Event::Key {
-                key: egui::Key::Escape,
-                physical_key: Some(egui::Key::Escape),
+                key,
+                physical_key: Some(key),
                 pressed,
                 repeat: false,
                 modifiers: egui::Modifiers::NONE,
@@ -158,9 +162,7 @@ fn ribbon_and_actions_fit_and_selection_changes_the_illustration() {
         "Выбор",
         "Звено",
         "Опора",
-        "Ползун ↔",
-        "Ползун ↕",
-        "Наклон",
+        "Ползун",
         "Привод",
         "Точка",
         "Сила",
@@ -175,9 +177,7 @@ fn ribbon_and_actions_fit_and_selection_changes_the_illustration() {
             "sketch-slider",
             "sketch-link",
             "sketch-ground",
-            "sketch-horizontal",
-            "sketch-vertical",
-            "sketch-inclined",
+            "sketch-aim",
             "sketch-drive",
             "sketch-point",
             "sketch-force",
@@ -214,6 +214,109 @@ fn ribbon_and_actions_fit_and_selection_changes_the_illustration() {
                     "{label} {view}"
                 );
             }
+            if view == "sketch-aim" {
+                let panel_left = text_center(&frame, "Данные").x - 30.;
+                let mut last = 0.;
+                for label in ["Угол от X", "0°", "90°", "Развернуть", "Задать"]
+                {
+                    let at = text_center(&frame, label);
+                    assert!(
+                        at.x > last && at.x < panel_left && at.y < 155.,
+                        "{size:?} {label} {at:?}"
+                    );
+                    last = at.x;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn slider_examples_keep_their_labels_separate_at_two_window_sizes() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    for file in [
+        "slider-horizontal.diada",
+        "slider-down.diada",
+        "slider-offset.diada",
+    ] {
+        app.sketch = Some(crate::sketch::Editor::open_example(file));
+        for size in [egui::vec2(840., 560.), egui::vec2(1120., 735.)] {
+            paint_at_size(&ctx, &mut app, vec![], size);
+            let frame = paint_at_size(&ctx, &mut app, vec![], size);
+            let canvas = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == egui::Color32::WHITE
+                            && r.rect.top() > 130.
+                            && r.rect.width() > 350.
+                            && r.rect.height() > 280. =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .expect("drawing surface");
+            let mut labels = Vec::new();
+            for shape in &frame.shapes {
+                if let egui::Shape::Text(t) = &shape.shape
+                    && canvas.contains(t.pos)
+                {
+                    let bounds = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    let name = t.galley.text();
+                    assert!(
+                        canvas.contains_rect(bounds),
+                        "{file} {size:?} clipped {name}"
+                    );
+                    for &(other, rect) in &labels {
+                        assert!(
+                            !bounds.intersects(rect),
+                            "{file} {size:?} {other} overlaps {name}"
+                        );
+                    }
+                    labels.push((name, bounds));
+                }
+            }
+            for name in ["O", "A", "B", "C", "C₁", "1", "2", "3", "S2", "S3", "F3"] {
+                assert_eq!(
+                    labels.iter().filter(|(s, _)| *s == name).count(),
+                    1,
+                    "{file} {size:?} {name}"
+                );
+            }
+            for size_label in ["400 мм", "1000 мм"] {
+                assert!(
+                    labels.iter().any(|(s, _)| *s == size_label),
+                    "{file} {size:?} {size_label}"
+                );
+            }
+            if file == "slider-offset.diada" {
+                assert!(labels.iter().any(|(s, _)| *s == "C₂"));
+                assert!(labels.iter().any(|(s, _)| *s == "-200 мм"));
+            } else {
+                let pins: Vec<_> = sketch_pins(&frame).collect();
+                let [o, _, b] = pins.as_slice() else {
+                    panic!("Expected O, A and B")
+                };
+                let axis = usize::from(file == "slider-horizontal.diada");
+                assert!(
+                    frame.shapes.iter().any(|s| {
+                        let egui::Shape::LineSegment {
+                            points: [a, end], ..
+                        } = &s.shape
+                        else {
+                            return false;
+                        };
+                        (a[axis] - b[axis]).abs() < 0.1
+                            && (end[axis] - o[axis]).abs() < 0.1
+                            && (a[1 - axis] - end[1 - axis]).abs() < 0.1
+                            && a[1 - axis] > b[1 - axis] + 60.
+                    }),
+                    "{file} {size:?} missing the 200 mm dimension beyond the rail"
+                );
+            }
         }
     }
 }
@@ -240,7 +343,8 @@ fn create_draw_dimension_undo_and_calculate_without_a_question() {
     }
     let open = paint(&ctx, &mut app, vec![]);
     assert!(app.can_save() && !app.sketch.as_ref().unwrap().valid());
-    let complete = click(&ctx, &mut app, text_center(&open, "Ползун ↔"));
+    let direction = click(&ctx, &mut app, text_center(&open, "Ползун"));
+    let complete = click(&ctx, &mut app, text_center(&direction, "0°"));
     check(&app);
     assert!(!app.sketch.as_ref().unwrap().valid());
     let complete = click(&ctx, &mut app, text_center(&complete, "Взять с эскиза"));
@@ -275,17 +379,7 @@ fn create_draw_dimension_undo_and_calculate_without_a_question() {
     click(&ctx, &mut app, oa);
     assert!(ctx.egui_wants_keyboard_input());
     paint(&ctx, &mut app, vec![egui::Event::Text("202,8".into())]);
-    paint(
-        &ctx,
-        &mut app,
-        vec![egui::Event::Key {
-            key: egui::Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }],
-    );
+    press_key(&ctx, &mut app, egui::Key::Enter);
     let edited = paint(&ctx, &mut app, vec![]);
     text_center(&edited, "202,8 мм");
     check(&app);
@@ -324,7 +418,8 @@ fn coordinate_first_entry_pastes_two_columns_and_closes_the_chain() {
     paint(&ctx, &mut app, vec![]);
     let points = paint(&ctx, &mut app, vec![]);
     let chain = click(&ctx, &mut app, text_center(&points, "Соединить по порядку"));
-    let ready = click(&ctx, &mut app, text_center(&chain, "Ползун ↔"));
+    let direction = click(&ctx, &mut app, text_center(&chain, "Ползун"));
+    let ready = click(&ctx, &mut app, text_center(&direction, "0°"));
     let editor = app.sketch.as_ref().unwrap();
     assert!(editor.can_calculate(), "{}", editor.status());
     click(&ctx, &mut app, text_center(&ready, "Применить"));
@@ -343,25 +438,79 @@ fn coordinate_first_entry_pastes_two_columns_and_closes_the_chain() {
     assert_eq!(app.fields[0].start, "53.130102");
 }
 
-fn rightmost_pin(out: &egui::FullOutput) -> egui::Pos2 {
-    out.shapes
+fn slider_workbench(ctx: &egui::Context) -> (Workbench, egui::FullOutput) {
+    let mut app = loaded(ctx);
+    app.open_sketch();
+    app.sketch.as_mut().unwrap().capture("sketch-slider");
+    paint(ctx, &mut app, vec![]);
+    let view = paint(ctx, &mut app, vec![]);
+    (app, view)
+}
+
+fn slider_angle(app: &Workbench) -> f64 {
+    let doc = app.sketch.as_ref().unwrap().committed().unwrap().0;
+    doc.bindings
         .iter()
-        .filter_map(|s| match &s.shape {
-            egui::Shape::Circle(c) if c.radius == 7. && c.center.y > 150. => Some(c.center),
-            _ => None,
-        })
+        .find(|b| b.path == FieldPath::GroundAngle(PairId(3)))
+        .unwrap()
+        .answer_text(&doc.journal)
+        .parse()
+        .unwrap()
+}
+
+fn sketch_pins(out: &egui::FullOutput) -> impl Iterator<Item = egui::Pos2> + '_ {
+    out.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Circle(c) if c.radius == 7. && c.center.y > 150. => Some(c.center),
+        _ => None,
+    })
+}
+
+fn rightmost_pin(out: &egui::FullOutput) -> egui::Pos2 {
+    sketch_pins(out)
         .max_by(|a, b| a.x.total_cmp(&b.x))
         .expect("A slider pin on the canvas")
 }
+
+#[test]
+fn a_sketch_can_start_with_a_slider_and_continue_with_two_links() {
+    let ctx = egui::Context::default();
+    let mut app = Workbench::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+    paint(&ctx, &mut app, vec![]);
+    let first = paint(&ctx, &mut app, vec![]);
+    let start = click(&ctx, &mut app, text_center(&first, "Создать"));
+    let pin = egui::pos2(655., 481.);
+    click(&ctx, &mut app, text_center(&start, "Ползун"));
+    let pending = click(&ctx, &mut app, pin);
+    text_center(&pending, "Задать");
+    escape(&ctx, &mut app);
+    let e = app.sketch.as_ref().unwrap();
+    assert!(!e.can_undo() && !e.can_calculate());
+    let start = paint(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, text_center(&start, "Ползун"));
+    let editing = click(&ctx, &mut app, pin);
+    let placed = click(&ctx, &mut app, text_center(&editing, "Задать"));
+    let actual = rightmost_pin(&placed);
+    assert!(
+        actual.distance(pin) < 0.25,
+        "placed at {actual:?}, requested {pin:?}"
+    );
+    click(&ctx, &mut app, egui::pos2(420., 321.));
+    let end = click(&ctx, &mut app, egui::pos2(247., 555.));
+    let closed = click(&ctx, &mut app, text_center(&end, "Опора"));
+    click(&ctx, &mut app, text_center(&closed, "Взять с эскиза"));
+    let e = app.sketch.as_ref().unwrap();
+    assert!(e.can_calculate(), "{}", e.status());
+    let (doc, fields) = e.committed().unwrap();
+    assert_eq!(doc.mechanism.formal_mobility(), 1);
+    assert_eq!(doc.mechanism.pairs.len(), 4);
+    assert!(!fields[0].rotational);
+}
+
 #[test]
 fn rail_clicks_reorient_the_slider_and_select_it_as_an_input() {
     let ctx = egui::Context::default();
-    let mut app = loaded(&ctx);
-    app.open_sketch();
-    app.sketch.as_mut().unwrap().capture("sketch-slider");
-    paint(&ctx, &mut app, vec![]);
-    let view = paint(&ctx, &mut app, vec![]);
-    let tool = click(&ctx, &mut app, text_center(&view, "Наклон"));
+    let (mut app, view) = slider_workbench(&ctx);
+    let tool = click(&ctx, &mut app, text_center(&view, "Ползун"));
     let pending = click(&ctx, &mut app, rightmost_pin(&tool) + egui::vec2(53., 20.));
     text_center(&pending, "Угол от X");
     let e = app.sketch.as_ref().unwrap();
@@ -376,6 +525,97 @@ fn rail_clicks_reorient_the_slider_and_select_it_as_an_input() {
 }
 
 #[test]
+fn slider_inline_dimensions_accept_fractions_that_begin_with_zero() {
+    for (file, dimension) in [
+        ("slider-horizontal.diada", "200 мм"),
+        ("slider-offset.diada", "-200 мм"),
+    ] {
+        let ctx = egui::Context::default();
+        let mut app = loaded(&ctx);
+        app.sketch = Some(crate::sketch::Editor::open_example(file));
+        paint(&ctx, &mut app, vec![]);
+        let view = paint(&ctx, &mut app, vec![]);
+        let label = text_center(&view, dimension);
+        click(&ctx, &mut app, label);
+        for c in ["0", ",", "5"] {
+            paint(&ctx, &mut app, vec![egui::Event::Text(c.into())]);
+            paint(&ctx, &mut app, vec![]);
+            assert!(
+                ctx.egui_wants_keyboard_input(),
+                "{file} lost input after {c}"
+            );
+        }
+        let doc = app.sketch.as_ref().unwrap().committed().unwrap().0;
+        assert!(
+            doc.bindings
+                .iter()
+                .any(|b| b.answer_text(&doc.journal) == "0.0005")
+        );
+    }
+}
+
+#[test]
+fn slider_enter_accepts_the_direction_under_the_cursor() {
+    let ctx = egui::Context::default();
+    let (mut app, view) = slider_workbench(&ctx);
+    let tool = click(&ctx, &mut app, text_center(&view, "Ползун"));
+    let editing = click(&ctx, &mut app, rightmost_pin(&tool));
+    let target = rightmost_pin(&editing) + egui::vec2(80., 80.);
+    paint(&ctx, &mut app, vec![egui::Event::PointerMoved(target)]);
+    paint(&ctx, &mut app, vec![]);
+    press_key(&ctx, &mut app, egui::Key::Enter);
+    let angle = slider_angle(&app);
+    assert!((angle + 45.).abs() < 0.2, "{angle}");
+}
+
+#[test]
+fn double_clicking_the_rail_edits_its_axis_and_escape_discards_the_preview() {
+    let ctx = egui::Context::default();
+    let (mut app, view) = slider_workbench(&ctx);
+    let original = app.sketch.as_ref().unwrap().committed().unwrap();
+    let rail = rightmost_pin(&view) + egui::vec2(52., 20.);
+    click(&ctx, &mut app, rail);
+    let active = click(&ctx, &mut app, rail);
+    text_center(&active, "Угол от X");
+    paint(&ctx, &mut app, vec![egui::Event::Text("30".into())]);
+    let preview = paint(&ctx, &mut app, vec![]);
+    text_center(&preview, "30°");
+    text_center(&preview, "-107,079");
+    escape(&ctx, &mut app);
+    let editor = app.sketch.as_ref().unwrap();
+    assert_eq!(
+        editor.committed().unwrap().0.mechanism,
+        original.0.mechanism
+    );
+    assert!(!editor.can_undo());
+}
+
+#[test]
+fn slider_angle_can_precede_the_pin_and_reverse_without_moving_it() {
+    let ctx = egui::Context::default();
+    let (mut app, view) = slider_workbench(&ctx);
+    let tool = click(&ctx, &mut app, text_center(&view, "Ползун"));
+    let armed = click(&ctx, &mut app, text_center(&tool, "90°"));
+    assert_eq!(slider_angle(&app), 0.);
+    let applied = click(&ctx, &mut app, rightmost_pin(&armed));
+    assert_eq!(slider_angle(&app), 90.);
+    let before = rightmost_pin(&applied);
+    let editing = click(&ctx, &mut app, text_center(&applied, "Ползун"));
+    let down = click(&ctx, &mut app, text_center(&editing, "Развернуть"));
+    assert_eq!(slider_angle(&app), -90.);
+    assert!(rightmost_pin(&down).distance(before) < 0.01);
+    let undo = click(&ctx, &mut app, text_center(&down, "Отменить"));
+    assert_eq!(slider_angle(&app), 90.);
+    let editing = click(&ctx, &mut app, text_center(&undo, "Ползун"));
+    assert!(ctx.egui_wants_keyboard_input());
+    paint(&ctx, &mut app, vec![egui::Event::Text("−22,5".into())]);
+    let armed = paint(&ctx, &mut app, vec![]);
+    text_center(&editing, "Угол от X");
+    click(&ctx, &mut app, text_center(&armed, "C₁ · ось"));
+    assert_eq!(slider_angle(&app), -22.5);
+}
+
+#[test]
 fn inclined_guide_uses_a_direction_or_a_typed_angle_without_a_dialogue() {
     let ctx = egui::Context::default();
     let mut app = Workbench::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
@@ -387,49 +627,35 @@ fn inclined_guide_uses_a_direction_or_a_typed_angle_without_a_dialogue() {
         click(&ctx, &mut app, pos);
     }
     let open = paint(&ctx, &mut app, vec![]);
-    let aim = click(&ctx, &mut app, text_center(&open, "Наклон"));
+    let aim = click(&ctx, &mut app, text_center(&open, "Ползун"));
     text_center(&aim, "Угол от X");
     escape(&ctx, &mut app);
     let open = paint(&ctx, &mut app, vec![]);
     text_center(&open, "Взять с эскиза");
-    let active = click(&ctx, &mut app, text_center(&open, "Наклон"));
+    let active = click(&ctx, &mut app, text_center(&open, "Ползун"));
     let center = rightmost_pin(&active);
     let pointed = click(&ctx, &mut app, center + egui::vec2(100., -100.));
     let drawn = click(&ctx, &mut app, text_center(&pointed, "Взять с эскиза"));
     let editor = app.sketch.as_ref().unwrap();
     assert!(editor.can_calculate(), "{}", editor.status());
-    let angle = |app: &Workbench| {
-        let doc = app.sketch.as_ref().unwrap().committed().unwrap().0;
-        let a = doc
-            .bindings
-            .iter()
-            .find(|b| b.path == FieldPath::GroundAngle(PairId(3)))
-            .unwrap();
-        a.answer_text(&doc.journal).parse::<f64>().unwrap()
-    };
-    assert!((angle(&app) - 45.).abs() < 0.2, "{}", angle(&app));
-    let reset = click(&ctx, &mut app, text_center(&drawn, "Ползун ↔"));
-    assert_eq!(angle(&app), 0.);
-    click(&ctx, &mut app, text_center(&reset, "Наклон"));
+    assert!(
+        (slider_angle(&app) - 45.).abs() < 0.2,
+        "{}",
+        slider_angle(&app)
+    );
+    let direction = click(&ctx, &mut app, text_center(&drawn, "Ползун"));
+    let reset = click(&ctx, &mut app, text_center(&direction, "0°"));
+    assert_eq!(slider_angle(&app), 0.);
+    click(&ctx, &mut app, text_center(&reset, "Ползун"));
     assert!(ctx.egui_wants_keyboard_input());
     paint(&ctx, &mut app, vec![egui::Event::Text("-22,5".into())]);
-    paint(
-        &ctx,
-        &mut app,
-        vec![egui::Event::Key {
-            key: egui::Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }],
-    );
+    press_key(&ctx, &mut app, egui::Key::Enter);
     let tilted = paint(&ctx, &mut app, vec![]);
     text_center(&tilted, "-22,5°");
-    assert_eq!(angle(&app), -22.5);
+    assert_eq!(slider_angle(&app), -22.5);
     assert!(app.state.is_none() && app.pending.is_none());
     click(&ctx, &mut app, text_center(&tilted, "Отменить"));
-    assert_eq!(angle(&app), 0.);
+    assert_eq!(slider_angle(&app), 0.);
 }
 
 #[test]

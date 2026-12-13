@@ -148,6 +148,11 @@ impl Review {
             .or_else(|| self.derived.get(k))
             .map(String::as_str)
     }
+    pub fn point(&self, d: &Draft, name: &str) -> Option<XY> {
+        let [x, y] = [Key::X(name.into()), Key::Y(name.into())]
+            .map(|key| self.value(d, &key).and_then(number));
+        Some([x?, y?])
+    }
     fn numeric(&mut self, d: &Draft, k: &Key) -> String {
         self.add(k.clone());
         let Some(raw) = self.value(d, k) else {
@@ -263,6 +268,9 @@ impl Review {
                     }
                     F::SignedOffset(_) => {
                         yn(self.value(d, &k).and_then(number).is_none_or(|v| v >= 0.))
+                    }
+                    F::LinkParameter(_) if matches!(k, Key::Offset(_)) => {
+                        self.numeric(d, &k).trim_start_matches(['-', '+']).into()
                     }
                     _ => self.numeric(d, &k),
                 }

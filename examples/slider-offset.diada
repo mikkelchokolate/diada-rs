@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "data": {
+    "pairs": [
+      {"name":"O","kind":"Revolute","links":["0","1"],"xy":[0,0]},
+      {"name":"A","kind":"Revolute","links":["1","2"],"xy":[103.527618,386.370331]},
+      {"name":"B","kind":"Revolute","links":["2","3"],"xy":[1086.007185,200]},
+      {"name":"C","kind":"Prismatic","links":["3","0"],"xy":[0,0]}
+    ],
+    "ground": "0",
+    "drivers": ["1"],
+    "groups": [],
+    "values": [
+      [{"X":"O"},"0"],
+      [{"Y":"O"},"0"],
+      [{"X":"C"},"0"],
+      [{"Y":"C"},"0"],
+      [{"Guide":"C"},"0"],
+      [{"Offset":"3"},"-200"],
+      [{"Length":"1"},"400"],
+      [{"Length":"2"},"1000"],
+      [{"Start":["1",true]},"75"],
+      [{"Branch":["2","3"]},"+"],
+      [{"Radius":["2","S2"]},"500"],
+      [{"Angle":["2","S2"]},"0"],
+      [{"Radius":["3","S3"]},"200"],
+      [{"Angle":["3","S3"]},"0"],
+      [{"Radius":["3","F3"]},"200"],
+      [{"Angle":["3","F3"]},"0"],
+      [{"Mass":"2"},"50"],
+      [{"Inertia":"2"},"10"],
+      [{"Mass":"3"},"100"],
+      [{"Inertia":"3"},"0"],
+      [{"Force":"F3"},"1000"],
+      [{"Direction":"F3"},"180"],
+      [{"Moment":"2"},"0"],
+      [{"Moment":"3"},"0"]
+    ],
+    "forces": true,
+    "extras": [
+      {"name":"S3","owner":"3","kind":"MassCenter"},
+      {"name":"S2","owner":"2","kind":"MassCenter"},
+      {"name":"F3","owner":"3","kind":"ForcePoint"}
+    ]
+  }
+}

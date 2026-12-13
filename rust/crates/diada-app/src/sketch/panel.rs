@@ -80,7 +80,15 @@ impl Editor {
         if self.draft.pairs.is_empty() && self.initial.pairs.is_empty() {
             return None;
         }
-        let color = if self.can_calculate() { TEAL } else { WARN };
+        let color = if self.direction.invalid() {
+            WARN
+        } else if self.direction.pin.is_some() {
+            MUTED
+        } else if self.can_calculate() {
+            TEAL
+        } else {
+            WARN
+        };
         ui.allocate_ui(egui::vec2(ui.available_width(), 40.), |ui| {
             let text = self.status();
             let label = egui::Label::new(RichText::new(&text).color(color).size(13.5)).wrap();
@@ -90,7 +98,8 @@ impl Editor {
                 .first()
                 .map_or_else(|| self.review.missing.first(), |(k, _)| k.as_ref());
             if let Some(key) = key
-                && self.direction.is_none()
+                && self.direction.pin.is_none()
+                && !self.direction.invalid()
                 && self.paste_error.is_none()
                 && !self
                     .review
@@ -200,6 +209,7 @@ impl Editor {
             }
         });
         let names = self.draft.coordinate_names();
+        let preview = self.preview_axis();
         egui::Grid::new("xy_data").spacing([6., 4.]).show(ui, |ui| {
             heading(ui, "Пара", first);
             heading(ui, "X, мм", cell);
@@ -207,31 +217,37 @@ impl Editor {
             ui.end_row();
             for (name, kind) in names {
                 let label = if kind == PairKind::Prismatic {
-                    format!("{name} · ось")
+                    format!("{name}₁ · ось")
                 } else {
                     name.clone()
                 };
-                if ui
-                    .selectable_label(
-                        self.selected_joint()
-                            .is_some_and(|i| self.draft.pairs[i].name == name),
-                        label,
-                    )
-                    .clicked()
-                {
-                    self.selected = self
-                        .draft
-                        .pairs
-                        .iter()
-                        .position(|p| p.name == name)
-                        .map(Selected::Joint);
+                let selected = self
+                    .selected_joint()
+                    .is_some_and(|i| self.draft.pairs[i].name == name);
+                let text = RichText::new(label).color(if selected { Color32::WHITE } else { INK });
+                let mut row = ui.selectable_label(selected, text);
+                if kind == PairKind::Prismatic {
+                    row =
+                        row.on_hover_text(format!("Координаты любой точки на направляющей {name}"));
                 }
-                self.cell(ui, Key::X(name.clone()), cell);
-                self.cell(ui, Key::Y(name), cell);
+                if row.clicked()
+                    && let Some(i) = self.draft.pairs.iter().position(|p| p.name == name)
+                {
+                    if self.tool == Tool::Slider
+                        && let Some(pin) = self.slider_pin(i)
+                    {
+                        self.finish(pin, Tool::Slider);
+                    } else {
+                        self.selected = Some(Selected::Joint(i));
+                    }
+                }
+                self.cell(ui, Key::X(name.clone()), cell, preview.as_ref());
+                self.cell(ui, Key::Y(name), cell, preview.as_ref());
                 ui.end_row();
             }
         });
         if self.draft.can_chain() && ui.button("Соединить по порядку").clicked() {
+            self.escape();
             self.draft.chain();
             self.tail = Some(self.draft.pairs.len() - 1);
             self.selected = self.tail.map(Selected::Joint);
@@ -323,8 +339,8 @@ impl Editor {
                         {
                             self.selected = Some(Selected::Link(l.clone()));
                         }
-                        self.cell(ui, Key::Length(l), cell);
-                        self.cell(ui, phi, cell);
+                        self.cell(ui, Key::Length(l), cell, None);
+                        self.cell(ui, phi, cell, None);
                         ui.end_row();
                     }
                 });
@@ -341,7 +357,7 @@ impl Editor {
             .collect::<Vec<_>>();
         if !rest.is_empty() {
             section(ui, "Направляющие");
-            self.show_params(ui, rest);
+            self.show_params(ui, rest, preview.as_ref());
         }
         for k in params.iter().filter(|k| matches!(k, Key::Branch(..))) {
             ui.horizontal(|ui| {
@@ -379,7 +395,25 @@ impl Editor {
             self.draft.clear_dimensions();
         }
     }
-    fn cell(&mut self, ui: &mut egui::Ui, k: Key, width: f32) {
+    fn cell(&mut self, ui: &mut egui::Ui, k: Key, width: f32, preview: Option<&Draft>) {
+        if let Some(trial) = preview
+            && trial.values.get(&k) != self.draft.values.get(&k)
+        {
+            let value = trial
+                .values
+                .get(&k)
+                .map_or_else(|| "?".into(), |s| short(s));
+            let old = self
+                .review
+                .value(&self.draft, &k)
+                .map_or_else(|| "?".into(), short);
+            ui.add_sized(
+                egui::vec2(width, 24.),
+                egui::Label::new(RichText::new(value).color(TEAL).strong()),
+            )
+            .on_hover_text(format!("До поворота  {old} {}", k.unit()));
+            return;
+        }
         let id = ui.make_persistent_id(("num", &k));
         if let Key::X(name) = &k
             && ui.memory(|m| m.has_focus(id))
@@ -449,11 +483,17 @@ impl Editor {
                 value,
                 k.unit()
             ));
+        } else if matches!(k, Key::Guide(_)) {
+            response.on_hover_text("Угол от +X против часовой стрелки. При изменении угла здесь точка на оси остаётся на месте.");
+        } else if matches!(k, Key::Offset(_)) {
+            response.on_hover_text(
+                "Смотрите вдоль стрелки. Справа от оси — плюс, слева — минус. На оси — ноль.",
+            );
         } else if matches!(k, Key::X(_)) {
             response.on_hover_text("Можно вставить из таблицы сразу два столбца X и Y. Пустая ячейка или ? означает неизвестную координату.");
         }
     }
-    fn show_params(&mut self, ui: &mut egui::Ui, params: Vec<Key>) {
+    fn show_params(&mut self, ui: &mut egui::Ui, params: Vec<Key>, preview: Option<&Draft>) {
         for k in params {
             let name = k.label(&self.draft);
             ui.horizontal(|ui| {
@@ -467,7 +507,7 @@ impl Editor {
                             .on_hover_text(&name);
                     },
                 );
-                self.cell(ui, k.clone(), 87.);
+                self.cell(ui, k.clone(), 87., preview);
                 ui.label(RichText::new(k.unit()).size(13.).color(MUTED));
             });
         }
@@ -683,11 +723,11 @@ impl Editor {
             .partition(|k| matches!(k, Key::Radius(..) | Key::Angle(..)));
         if !points.is_empty() {
             section(ui, "Положение точек");
-            self.show_params(ui, points);
+            self.show_params(ui, points, None);
         }
         if !loads.is_empty() {
             section(ui, "Массы и нагрузки");
-            self.show_params(ui, loads);
+            self.show_params(ui, loads, None);
         }
     }
 }

@@ -11,6 +11,7 @@ mod tests;
 mod canvas;
 mod panel;
 mod ribbon;
+mod symbols;
 
 use crate::analysis::InputFields;
 use compile::Review;
@@ -32,24 +33,39 @@ enum Page {
     Loads,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-enum Axis {
-    Horizontal,
-    Vertical,
-    Inclined,
-}
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 enum Tool {
     Select,
     Link,
     Ground,
-    Slider(Axis),
+    Slider,
     Drive,
     Point,
     Force,
 }
+#[derive(Clone, Copy)]
+enum SliderPin {
+    Existing(usize),
+    New(XY),
+}
+impl SliderPin {
+    fn index(self) -> Option<usize> {
+        match self {
+            Self::Existing(i) => Some(i),
+            Self::New(_) => None,
+        }
+    }
+    fn position(self, d: &Draft) -> Option<XY> {
+        match self {
+            Self::Existing(i) => d.pairs.get(i)?.xy,
+            Self::New(xy) => Some(xy),
+        }
+    }
+}
+#[derive(Default)]
 struct Direction {
-    pin: usize,
+    pin: Option<SliderPin>,
     angle: String,
+    pointed: Option<f64>,
     focus: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,10 +95,10 @@ pub struct Editor {
     redo: Vec<Draft>,
     coalesce: Option<egui::Id>,
     tool: Tool,
-    direction: Option<Direction>,
+    direction: Direction,
     tail: Option<usize>,
     selected: Option<Selected>,
-    inline: Option<Key>,
+    inline: Option<(Key, egui::Rect)>,
     focus: bool,
     paste_error: Option<String>,
     page: Page,
@@ -143,7 +159,7 @@ impl Editor {
             redo: Vec::new(),
             coalesce: None,
             tool,
-            direction: None,
+            direction: Direction::default(),
             tail: None,
             selected: None,
             inline: None,
@@ -219,19 +235,26 @@ impl Editor {
     pub fn capture(&mut self, view: &str) {
         match view {
             "sketch-slider" => self.preview_example(true),
+            "sketch-guide" => {
+                self.preview_example(true);
+                self.choose(Tool::Slider);
+            }
             "sketch-aim" => {
                 self.preview_example(true);
                 self.selected = Some(Selected::Joint(2));
-                self.choose(Tool::Slider(Axis::Inclined));
-                if let Some(direction) = &mut self.direction {
-                    direction.angle = "30".into();
-                }
+                self.choose(Tool::Slider);
+                self.direction.angle = "30".into();
             }
-            "sketch-inclined" => {
+            "sketch-inclined" | "sketch-vertical" | "sketch-horizontal" => {
                 self.preview_example(true);
-                self.set_axis(2, 30.);
+                let angle = match view {
+                    "sketch-vertical" => -90.,
+                    "sketch-horizontal" => 0.,
+                    _ => 30.,
+                };
+                self.set_axis(2, angle);
                 self.refresh();
-                self.tool = Tool::Slider(Axis::Inclined);
+                self.selected = Some(Selected::Joint(2));
             }
             "sketch-four" => self.preview_example(false),
             "sketch-choice" => {
@@ -254,16 +277,14 @@ impl Editor {
                 }
                 self.refresh();
             }
-            "sketch-link" | "sketch-ground" | "sketch-horizontal" | "sketch-vertical"
-            | "sketch-drive" | "sketch-point" | "sketch-force" => {
+            "sketch-link" | "sketch-ground" | "sketch-drive" | "sketch-point" | "sketch-force" => {
+                self.escape();
                 if self.draft.pairs.is_empty() {
                     self.preview_example(true)
                 }
                 self.tool = match view {
                     "sketch-link" => Tool::Link,
                     "sketch-ground" => Tool::Ground,
-                    "sketch-horizontal" => Tool::Slider(Axis::Horizontal),
-                    "sketch-vertical" => Tool::Slider(Axis::Vertical),
                     "sketch-drive" => Tool::Drive,
                     "sketch-point" => Tool::Point,
                     _ => Tool::Force,
@@ -275,13 +296,13 @@ impl Editor {
         }
     }
     pub fn valid(&self) -> bool {
-        self.direction.is_none() && self.review.ready.is_some()
+        self.direction.pin.is_none() && self.review.ready.is_some()
     }
     pub fn can_calculate(&self) -> bool {
         self.valid() && self.review.missing.is_empty() && self.review.warning.is_none()
     }
     pub fn committed(&self) -> Option<(LoadedDialogue, Vec<InputFields>)> {
-        if self.direction.is_some() {
+        if self.direction.pin.is_some() {
             return None;
         }
         Some((self.review.ready.clone()?, self.review.inputs.clone()))
@@ -316,12 +337,10 @@ impl Editor {
         if self.tail.is_some_and(|i| i >= self.draft.pairs.len()) {
             self.tail = None
         }
-        if self
-            .direction
-            .as_ref()
-            .is_some_and(|d| !self.draft.accepts_slider(d.pin))
+        if let Some(SliderPin::Existing(i)) = self.direction.pin
+            && !self.draft.accepts_slider(i)
         {
-            self.direction = None
+            self.direction = Direction::default()
         }
         if matches!(self.selected,Some(Selected::Joint(i)) if i>=self.draft.pairs.len()) {
             self.selected = None
@@ -347,7 +366,7 @@ impl Editor {
     fn escape(&mut self) {
         self.tool = Tool::Select;
         self.tail = None;
-        self.direction = None;
+        self.direction = Direction::default();
         self.inline = None;
         self.drag = None;
         self.focus = false;
@@ -364,8 +383,16 @@ impl Editor {
         self.refresh();
     }
     pub fn status(&self) -> String {
-        if self.direction.is_some() {
-            return "Задайте направление ползуна или отмените наклон.".into();
+        if self.tool == Tool::Slider {
+            if self.direction.invalid() {
+                return "Введите угол от −36 000° до 36 000°.".into();
+            }
+            if let Some(pin) = self.direction.pin {
+                if pin.position(&self.draft).is_none() {
+                    return "Координаты шарнира неизвестны. Введите угол.".into();
+                }
+                return "Угол от +X отсчитывается против часовой стрелки.".into();
+            }
         }
         if let Some(e) = &self.paste_error {
             return e.clone();
