@@ -32,10 +32,10 @@ impl Review {
     pub fn check(d: &mut Draft, title: &str) -> Self {
         let mut r = Self::default();
         if let Err(e) = r.compile(d, title) {
-            r.errors.push((None, e));
             if r.groups.is_empty() {
                 r.infer(d, None);
             }
+            r.errors.push((None, e));
             for p in &d.pairs {
                 if p.has(&d.ground) {
                     r.add(Key::X(p.name.clone()));
@@ -121,6 +121,11 @@ impl Review {
         r
     }
     fn sync_known(&self, d: &mut Draft) {
+        for i in 0..d.bends.len() {
+            if let Some(xy) = self.point(d, &d.bends[i].points[1]) {
+                d.bends[i].xy = Some(xy);
+            }
+        }
         for p in &mut d.pairs {
             let [x, y] = [Key::X(p.name.clone()), Key::Y(p.name.clone())].map(|k| {
                 d.values

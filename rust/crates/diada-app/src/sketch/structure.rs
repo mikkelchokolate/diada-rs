@@ -42,7 +42,7 @@ impl Draft {
         for (i, p) in self.pairs.iter().enumerate() {
             if p.loose() {
                 return Err(format!(
-                    "Свободный конец {}. Продолжите звено, поставьте опору или ползун.",
+                    "Свободный конец {}. Продолжите цепь или выберите опору, ползун или кулису.",
                     p.name
                 ));
             }
@@ -57,11 +57,30 @@ impl Draft {
             m.add_pair(p.kind, name(&p.name)?, [a, b])
                 .map_err(|_| format!("Строка {} повторяет уже заданную связь.", i + 1))?;
         }
+        if let Some((i, link)) = self.unused_support(None) {
+            let point = &self.pairs[i].name;
+            return Err(format!(
+                "У звена {link} есть только шарнир {point}. Уберите лишнюю связь или задайте второй конец."
+            ));
+        }
+        let mobility = m.formal_mobility();
+        if mobility == 0 && !self.bends.is_empty() {
+            return Err(
+                "W = 0. Схема неподвижна. Для движения нужна ещё одна степень свободы.".into(),
+            );
+        }
         let (controller, state) = StructureForm::from_model(&m).commit()?;
         let ground = m
             .link_by_name(name(&self.ground)?)
             .ok_or_else(|| format!("Стойка {} не встречается в связях.", self.ground))?;
-        let mobility = m.formal_mobility();
+        for (i, l) in m.links.iter().enumerate() {
+            if LinkId(i) != ground && l.pairs[1].is_none() {
+                return Err(format!(
+                    "У звена {} только одна пара. Укажите вторую связь.",
+                    l.name
+                ));
+            }
+        }
         if self.drivers.len() as isize != mobility {
             return Err(format!(
                 "Степеней свободы {mobility}. Укажите столько же ведущих звеньев."
@@ -76,14 +95,6 @@ impl Draft {
                 return Err("Выберите разные ведущие звенья, кроме стойки.".into());
             }
             inputs.push(id);
-        }
-        for (i, l) in m.links.iter().enumerate() {
-            if LinkId(i) != ground && l.pairs[1].is_none() {
-                return Err(format!(
-                    "У звена {} только одна пара. Укажите вторую связь.",
-                    l.name
-                ));
-            }
         }
         m.set_ground_and_inputs(ground, inputs).map_err(|_| {
             "Ведущее звено должно быть связано со стойкой одной из двух основных пар.".to_string()

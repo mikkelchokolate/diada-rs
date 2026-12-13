@@ -4,6 +4,12 @@ use diada_core::*;
 use diada_io::*;
 
 impl super::Editor {
+    pub(crate) fn slot_with_spare_support() -> Self {
+        before_slot_merge(true)
+    }
+    pub(crate) fn angle_four_bar() -> Self {
+        Self::from_draft("OABC".into(), angle_four_bar(), false)
+    }
     pub(crate) fn open_example(file: &str) -> Self {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../examples")
@@ -688,6 +694,42 @@ fn reversing_a_rough_slider_leaves_unspecified_values_unknown() {
     assert!(Review::check(&mut d, "Test").ready.is_none());
 }
 
+fn angle_four_bar() -> Draft {
+    let mut d = Draft::template(false);
+    d.set_ground_point(3, [800., 200.]);
+    d.edit_value(&Key::Length("1".into()), "500");
+    d.edit_value(&Key::Length("2".into()), "500");
+    d.edit_value(&Key::Length("3".into()), "");
+    d.edit_value(&Key::Start("1".into(), true), "80");
+    d.edit_value(&Key::Heading("2".into()), "90");
+    d
+}
+
+#[test]
+fn joining_the_two_500_mm_links_replaces_a_with_a_corner_and_blocks_motion() {
+    use super::joint_angle::JointAngle;
+    let mut d = angle_four_bar();
+    let r = checked(&mut d);
+    let mut pair = JointAngle::between(&d, "2", "1").unwrap();
+    assert!((pair.opening(&d, &r).unwrap() - 170.).abs() < 1e-4);
+    pair.clockwise = true;
+    pair.merge(&mut d, &r, "90").unwrap();
+    assert_eq!(d.links(), ["1", "3"]);
+    assert_eq!(d.pairs.len(), 3);
+    assert!(d.pairs.iter().all(|p| p.name != "A"));
+    let r = Review::check(&mut d, "test");
+    assert!(r.ready.is_none());
+    assert!(r.errors[0].1.contains("W = 0"), "{:?}", r.errors);
+    assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+    assert!(distance(r.point(&d, "A").unwrap(), [86.824089, 492.403877]) < 0.00001);
+    assert!(distance(r.point(&d, "B").unwrap(), [579.227965, 405.579788]) < 0.00001);
+    assert_eq!(r.value(&d, &Key::Length("3".into())), Some("301.667599"));
+    assert_eq!(r.value(&d, &Key::Angle("1".into(), "A".into())), Some("45"));
+    d.bends[0].clockwise = false;
+    let r = Review::check(&mut d, "test");
+    assert!(distance(r.point(&d, "B").unwrap(), [-405.579788, 579.227965]) < 0.00001);
+}
+
 #[test]
 fn both_arms_of_a_rigid_lever_keep_the_entered_angle_for_a_full_turn() {
     use crate::analysis::{SeriesKind, calculate, config};
@@ -761,4 +803,317 @@ fn the_three_slider_examples_have_equivalent_motion_for_a_full_turn() {
         max_error_mm = max_error_mm.max(error * 1000.);
     }
     assert!(max_error_mm < 0.001, "maximum deviation {max_error_mm} mm");
+}
+
+fn position(m: &Mechanism, name: &str) -> XY {
+    m.pairs
+        .iter()
+        .find(|p| p.name.display() == name)
+        .unwrap()
+        .state
+        .display_xy()
+}
+
+#[test]
+fn rigid_corner_keeps_its_dimensions_and_shape_with_either_slot_or_two_more_rods() {
+    use crate::analysis::{SeriesKind, calculate, config};
+    for slot in [None, Some("sketch-slot-ground"), Some("sketch-slot-moving")] {
+        let mut e = if let Some(view) = slot {
+            let mut e = super::Editor::angle_four_bar();
+            e.capture("sketch-joined");
+            e.capture(view);
+            e
+        } else {
+            super::Editor::open_example("angle-rigid-motion.diada")
+        };
+        assert!(e.can_calculate(), "{slot:?} {}", e.status());
+        let (doc, mut inputs) = e.committed().unwrap();
+        assert_eq!(doc.mechanism.links.len(), 4);
+        assert_eq!(doc.mechanism.formal_mobility(), 1);
+        assert_eq!(inputs[0].start, "35");
+        let loaded = load_dialogue(&doc.journal, &doc.mechanism.title, &TpNumbers).unwrap();
+        assert_eq!(doc.mechanism, loaded.mechanism);
+        let sheet = e.remember();
+        assert_eq!(
+            sheet.driver_angles(&inputs[0]).as_deref(),
+            Some("Отсчёт по OB. Угол OA = 80°")
+        );
+        let series = calculate(
+            loaded.mechanism,
+            config(&inputs, 72, false).unwrap(),
+            SeriesKind::Analysis,
+        );
+        assert_eq!(series.frames.len(), 72);
+        for frame in series.frames {
+            let m = frame.unwrap().mechanism;
+            let [o, a, b, c] = ["O", "A", "B", "C"].map(|name| position(&m, name));
+            let angle = (bearing(a, b) - bearing(a, o)).rem_euclid(360.);
+            assert!((angle - 90.).abs() < 1e-4, "{slot:?} {angle}");
+            assert!((distance(o, a) - 0.5).abs() < 1e-7);
+            assert!((distance(a, b) - 0.5).abs() < 1e-6);
+            assert!(distance(c, [0.8, 0.2]) < 1e-8);
+            let mut scene = crate::drawing::Scene::motion(&m);
+            sheet.draw_bends(&mut scene);
+            let link = scene.members.iter().find(|l| l.name == "1").unwrap();
+            assert_eq!(scene.paths.iter().filter(|p| p.key == link.key).count(), 2);
+            let vertex = scene.nodes.iter().find(|n| n.name == "A").unwrap();
+            assert!(scene.rigid_angles.iter().any(
+                |r| r.position == vertex.position && (r.sweep.to_degrees() - 90.).abs() < 0.001
+            ));
+            if let Some(view) = slot {
+                let stone = scene.nodes.iter().find(|n| n.name == "D").unwrap();
+                let pivot = if view == "sketch-slot-ground" { c } else { b };
+                assert!(
+                    distance([stone.position.x as f64, stone.position.y as f64], pivot) < 1e-6,
+                    "{slot:?}"
+                );
+            }
+        }
+        inputs[0].start = "45".into();
+        e.restore_inputs(&sheet, &inputs);
+        assert!(e.can_calculate(), "{}", e.status());
+        assert_eq!(e.draft.value(&Key::ArmHeading("1".into(), 0)), 90.);
+        assert_eq!(e.committed().unwrap().1[0].start, "45");
+    }
+}
+
+#[test]
+fn sketch_angle_survives_saving_without_a_degree_of_freedom_and_can_be_edited() {
+    let mut e = super::Editor::angle_four_bar();
+    e.capture("sketch-joined");
+    let path = std::env::temp_dir().join(format!("diada-joined-{}.diada", std::process::id()));
+    e.save_project(&path).unwrap();
+    let mut reopened = super::Editor::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(reopened.draft, e.draft);
+    reopened.draft.edit_value(&Key::Bend("1".into()), "60");
+    reopened.refresh();
+    assert!(reopened.status().contains("W = 0"));
+    let [o, a, b] =
+        ["O", "A", "B"].map(|name| reopened.review.point(&reopened.draft, name).unwrap());
+    assert!(((bearing(a, b) - bearing(a, o)).rem_euclid(360.) - 60.).abs() < 1e-5);
+    assert!((distance(a, b) - 500.).abs() < 1e-4);
+}
+
+#[test]
+fn a_slot_at_the_free_end_builds_the_same_pairs_as_the_manual_example() {
+    let mut e = super::Editor::new(None);
+    e.choose(super::Tool::Slot);
+    for xy in [[0., 0.], [101.4, 175.629952], [324.03, 80.]] {
+        e.slot_click(None, None, xy);
+        e.refresh();
+    }
+    assert_eq!(e.draft.groups, [["3", "2"]]);
+    e.draft.edit_value(&Key::Length("1".into()), "202.8");
+    e.draft.edit_value(&Key::Start("1".into(), true), "60");
+    let r = checked(&mut e.draft);
+    let sample = super::Editor::open_example("slider-pivot.diada");
+    assert_eq!(sample.draft.pairs, e.draft.pairs);
+    assert_eq!(
+        sample.review.ready.unwrap().journal.to_bytes(),
+        r.ready.unwrap().journal.to_bytes()
+    );
+}
+
+#[test]
+fn replace_a_grounded_slider_with_a_slot_without_losing_forces_or_input() {
+    let mut e = super::Editor::open_example("slider-horizontal.diada");
+    let before = e.draft.clone();
+    let b = before.xy("B").unwrap();
+    e.choose(super::Tool::Slot);
+    e.slot_click(Some(2), None, b);
+    e.refresh();
+    assert!(e.can_calculate(), "{}", e.status());
+    assert_eq!(e.draft.extras, before.extras);
+    assert_eq!(e.draft.groups, [["3", "2"]]);
+    assert!(distance(e.draft.xy("C").unwrap(), b) < 1e-5);
+    assert!(!e.draft.values.contains_key(&Key::Guide("C".into())));
+    assert_eq!(e.draft.value(&Key::Force("F3".into())), 1000.);
+    assert_eq!(e.draft.value(&Key::Start("1".into(), true)), 75.);
+}
+
+#[test]
+fn unset_arms_remain_visible_until_their_dimensions_are_taken_from_the_sketch() {
+    let mut d = angle_four_bar();
+    d.clear_dimensions();
+    let mut e = super::Editor::from_draft("Draft".into(), d, false);
+    e.capture("sketch-joined");
+    assert!(e.draft.xy("A").is_some());
+    assert!(!e.draft.values.contains_key(&Key::Arm("1".into(), 0)));
+    e.capture("sketch-slot-ground");
+    e.review.use_sketch(&mut e.draft);
+    e.refresh();
+    assert!(e.can_calculate(), "{} {:?}", e.status(), e.draft.values);
+    assert_eq!(e.draft.value(&Key::Bend("1".into())), 90.);
+    for k in [Key::Length("1".into()), Key::Start("1".into(), true)] {
+        assert!(!e.draft.values.contains_key(&k));
+    }
+}
+
+#[test]
+fn initial_angle_replaces_an_impossible_slider_reach_and_leaves_a_hinge() {
+    use crate::analysis::{SeriesKind, calculate, config};
+    let mut d = Draft::template(true);
+    d.clear_dimensions();
+    d.set_ground_point(3, [0., 30.]);
+    d.values.remove(&Key::X("C".into()));
+    d.pairs[1].xy = Some([520., -205.]);
+    d.pairs[2].xy = Some([2000., 30.]);
+    d.edit_value(&Key::X("B".into()), "2000");
+    d.edit_value(&Key::Length("1".into()), "500");
+    d.edit_value(&Key::Length("2".into()), "1500");
+    d.values
+        .insert(Key::Branch("2".into(), "3".into()), "+".into());
+    let mut e = super::Editor::from_draft("Slider".into(), d, false);
+    assert!(!e.can_calculate());
+    e.capture("sketch-initial-angle");
+    assert!(e.can_calculate(), "{}", e.status());
+    assert!(!e.draft.values.contains_key(&Key::X("B".into())));
+    assert_eq!(e.draft.values[&Key::X("C".into())], "0");
+    assert!((e.draft.xy("B").unwrap()[0] - 1948.881).abs() < 0.001);
+    let (doc, mut inputs) = e.committed().unwrap();
+    inputs[0].motion.step = "5".into();
+    let series = calculate(
+        doc.mechanism,
+        config(&inputs, 72, false).unwrap(),
+        SeriesKind::Analysis,
+    );
+    let angles: Vec<_> = series
+        .frames
+        .into_iter()
+        .map(|frame| {
+            let m = frame.unwrap().mechanism;
+            let [o, a, b] = ["O", "A", "B"].map(|s| position(&m, s));
+            ((bearing(a, b) - bearing(a, o) + 180.).rem_euclid(360.) - 180.).abs()
+        })
+        .collect();
+    assert_eq!(angles.len(), 72);
+    assert!((angles[0] - 150.).abs() < 1e-4);
+    assert!((angles[1] - angles[0]).abs() > 1.);
+}
+
+#[test]
+fn slot_can_follow_a_drawn_crank_or_use_the_end_of_an_existing_rod() {
+    for with_rod in [false, true] {
+        let mut d = Draft::default();
+        let o = d.add_anchor([0., 0.]);
+        let a = d.extend(o, None, [100., 150.]);
+        let c = [320., 80.];
+        let tail = if with_rod { d.extend(a, None, c) } else { a };
+        let mut e = super::Editor::from_draft("Slot".into(), d, false);
+        e.tail = Some(tail);
+        e.choose(super::Tool::Slot);
+        e.slot_click(with_rod.then_some(tail), None, c);
+        e.refresh();
+        e.review.use_sketch(&mut e.draft);
+        let r = checked(&mut e.draft);
+        assert_eq!(r.groups, [["3", "2"]]);
+        assert!(distance(e.draft.xy("C").unwrap(), c) < 1e-6);
+    }
+}
+
+fn before_slot_merge(extra: bool) -> super::Editor {
+    let mut d = Draft {
+        drivers: vec!["2".into()],
+        groups: vec![["5".into(), "4".into()]],
+        pairs: vec![
+            Joint::new("O", "0", "2", Some([0., 0.])),
+            Joint::new("A", "2", "3", Some([86.824, 492.404])),
+            Joint::new("B", "3", "4", Some([86.824, 992.404])),
+            Joint::new("C", "4", "5", Some([634.9, 130.3])),
+            Joint::new("D", "5", "0", Some([634.9, 130.3])),
+        ],
+        ..Default::default()
+    };
+    d.pairs[3].kind = PairKind::Prismatic;
+    d.set_ground_point(0, [0., 0.]);
+    d.set_ground_point(4, [634.9, 130.3]);
+    if extra {
+        d.pairs.insert(0, Joint::new("O", "0", "1", Some([0., 0.])));
+    }
+    for (key, value) in [
+        (Key::Length("2".into()), "500"),
+        (Key::Length("3".into()), "500"),
+        (Key::Start("2".into(), true), "80"),
+        (Key::Heading("3".into()), "90"),
+        (Key::Offset("4".into()), "0"),
+        (Key::Offset("5".into()), "0"),
+    ] {
+        d.edit_value(&key, value);
+    }
+    let mut e = super::Editor::from_draft("OAB-CD".into(), d, false);
+    e.choose(super::Tool::Angle);
+    e.pick_angle_arm("2");
+    e.pick_angle_arm("3");
+    e
+}
+
+#[test]
+fn merging_oa_after_placing_the_slot_keeps_the_block_on_d() {
+    for extra in [true, false] {
+        let mut e = before_slot_merge(extra);
+        assert!(e.angle.pair.as_ref().unwrap().clockwise);
+        e.apply_angle();
+        e.refresh();
+        assert!(
+            e.can_calculate(),
+            "extra={extra} {} {:?}",
+            e.status(),
+            e.draft.pairs
+        );
+        assert_eq!(e.draft.drivers, ["2"]);
+        assert_eq!(e.draft.links(), ["2", "4", "5"]);
+        assert_eq!(e.draft.pairs.len(), 4);
+        assert_eq!(e.review.groups, [["5", "4"]]);
+        let (doc, inputs) = e.committed().unwrap();
+        let sample = super::Editor::open_example("OAB-CD.diada");
+        assert_eq!(doc.journal, sample.committed().unwrap().0.journal);
+        let series = crate::analysis::calculate(
+            doc.mechanism,
+            crate::analysis::config(&inputs, 72, false).unwrap(),
+            crate::analysis::SeriesKind::Analysis,
+        );
+        assert_eq!(series.frames.len(), 72);
+        for f in series.frames {
+            let m = f.unwrap().mechanism;
+            let [o, a, b, d] = ["O", "A", "B", "D"].map(|s| position(&m, s));
+            assert!(((bearing(a, b) - bearing(a, o)).rem_euclid(360.) - 90.).abs() < 1e-4);
+            let scene = crate::drawing::Scene::motion(&m);
+            let stone = scene.nodes.iter().find(|n| n.name == "C").unwrap();
+            assert!(distance([stone.position.x as f64, stone.position.y as f64], d) < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn starting_again_at_an_unfinished_support_uses_its_first_link() {
+    let mut e = super::Editor::new(None);
+    let o = e.draft.add_anchor([0., 0.]);
+    let a = e.draft.extend(o, None, [100., 150.]);
+    e.remove_row(a);
+    e.draft.extend(o, None, [120., 100.]);
+    assert_eq!(e.draft.pairs.len(), 2);
+    assert_eq!(e.draft.links(), ["1"]);
+}
+
+#[test]
+fn deleting_only_a_spare_support_does_not_move_the_slot() {
+    let mut e = before_slot_merge(true);
+    e.remove_row(0);
+    assert_eq!(e.draft.groups, [["5", "4"]]);
+}
+
+#[test]
+fn merging_oa_preserves_other_links_on_the_same_ground_pin() {
+    let mut e = before_slot_merge(true);
+    e.draft
+        .pairs
+        .push(Joint::new("E", "1", "6", Some([-100., 80.])));
+    e.apply_angle();
+    assert_eq!(e.draft.pairs.iter().filter(|p| p.name == "O").count(), 2);
+    let mut e = before_slot_merge(true);
+    e.draft.edit_value(&Key::Length("1".into()), "100");
+    e.apply_angle();
+    assert!(e.draft.pairs.iter().any(|p| p.has("1")));
+    assert_eq!(e.draft.value(&Key::Length("1".into())), 100.);
 }

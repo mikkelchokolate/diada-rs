@@ -1,5 +1,6 @@
 //! The drawing can be incomplete. Only a complete, replayed journal ever
 //! replaces a workbench document. Names survive arena reordering as rows move.
+use super::joint_angle::{Bend, JointAngle};
 use diada_core::{Mechanism, PairKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +48,10 @@ pub enum Key {
     Between(String),
     Start(String, bool),
     Heading(String),
+    JointAngle(JointAngle),
+    Arm(String, usize),
+    ArmHeading(String, usize),
+    Bend(String),
     Branch(String, String),
     Choice(String),
     Radius(String, String),
@@ -61,8 +66,16 @@ impl Key {
     pub fn unit(&self) -> &'static str {
         use Key::*;
         match self {
-            X(_) | Y(_) | Length(_) | Offset(_) | Radius(..) | Start(_, false) => "мм",
-            Guide(_) | Angle(..) | Between(_) | Direction(_) | Start(_, true) | Heading(_) => "°",
+            X(_) | Y(_) | Length(_) | Offset(_) | Radius(..) | Start(_, false) | Arm(..) => "мм",
+            Guide(_)
+            | Angle(..)
+            | Between(_)
+            | Direction(_)
+            | Start(_, true)
+            | Heading(_)
+            | JointAngle(_)
+            | ArmHeading(..)
+            | Bend(_) => "°",
             Mass(_) => "кг",
             Inertia(_) => "кг·м²",
             Force(_) => "Н",
@@ -96,6 +109,19 @@ impl Key {
             Start(l, true) => format!("Начальный угол {l}"),
             Start(l, false) => format!("Начальный ход {l}"),
             Heading(l) => format!("Угол звена {l}"),
+            JointAngle(pair) => pair.label(d),
+            Arm(l, i) | ArmHeading(l, i) => {
+                let part = d.bend(l).map_or_else(|| l.clone(), |b| b.arm_name(*i));
+                let kind = if matches!(self, Arm(..)) {
+                    "Длина"
+                } else {
+                    "Угол"
+                };
+                format!("{kind} {part}")
+            }
+            Bend(l) => d
+                .bend(l)
+                .map_or_else(|| format!("Изгиб звена {l}"), |b| b.label()),
             Branch(a, b) => format!("Сборка {a}–{b}"),
             Choice(p) => format!("Положение {p}"),
             Radius(l, p) => format!("{p} · расстояние на {l}"),
@@ -130,6 +156,8 @@ pub struct Draft {
     #[serde(default = "default_positions")]
     pub positions: usize,
     pub groups: Vec<[String; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bends: Vec<Bend>,
     #[serde(with = "super::project::values")]
     pub values: BTreeMap<Key, String>,
     pub forces: bool,
@@ -147,6 +175,7 @@ impl Default for Draft {
             motion: BTreeMap::new(),
             positions: default_positions(),
             groups: Vec::new(),
+            bends: Vec::new(),
             values: BTreeMap::new(),
             forces: false,
             extras: Vec::new(),
@@ -207,6 +236,13 @@ impl Draft {
         let merging = self.pairs.iter().filter(|p| p.name == new).count()
             + self.extras.iter().filter(|p| p.name == new).count()
             > 1;
+        for bend in &mut self.bends {
+            for name in &mut bend.points {
+                if name == old {
+                    *name = new.to_owned();
+                }
+            }
+        }
         let changed = std::mem::take(&mut self.values);
         for (mut key, value) in changed {
             use Key::*;
@@ -233,6 +269,7 @@ impl Draft {
     }
     pub fn prune_values(&mut self) {
         let links = self.links();
+        self.bends.retain(|b| links.contains(&b.link));
         self.motion.retain(|name, _| links.contains(name));
         let point = |s: &String| {
             self.pairs.iter().any(|p| p.name == *s) || self.extras.iter().any(|p| p.name == *s)
@@ -242,6 +279,8 @@ impl Draft {
             match key {
                 X(p) | Y(p) | Guide(p) | Choice(p) | Force(p) | Direction(p) => point(p),
                 Radius(l, p) | Angle(l, p) => point(p) && links.contains(l),
+                JointAngle(pair) => pair.links.iter().all(|l| links.contains(l)),
+                Arm(l, _) | ArmHeading(l, _) | Bend(l) => self.bends.iter().any(|b| b.link == *l),
                 Length(l)
                 | Offset(l)
                 | Between(l)
@@ -255,7 +294,7 @@ impl Draft {
         });
     }
     pub fn detach_link(&mut self, l: &str) {
-        self.groups.clear();
+        self.groups.retain(|pair| !pair.iter().any(|id| id == l));
         self.pairs.retain_mut(|p| {
             if !p.has(l) {
                 return true;
@@ -369,6 +408,10 @@ impl Draft {
             Key::Length(_)
             | Key::Start(..)
             | Key::Heading(_)
+            | Key::JointAngle(_)
+            | Key::Arm(..)
+            | Key::ArmHeading(..)
+            | Key::Bend(_)
             | Key::Branch(..)
             | Key::Choice(_) => false,
             Key::Offset(_) => number(v) == Some(0.),
@@ -392,7 +435,11 @@ impl Draft {
             .unwrap_or_default()
     }
     pub fn xy(&self, name: &str) -> Option<XY> {
-        self.pairs.iter().find(|p| p.name == name)?.xy
+        self.pairs
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.xy)
+            .or_else(|| self.bends.iter().find(|b| b.points[1] == name)?.xy)
     }
     pub fn fresh_name(&self) -> String {
         let used = |s: &str| {
@@ -451,7 +498,7 @@ impl Draft {
         }
         i
     }
-    fn connect(&mut self, i: usize, link: &str) {
+    pub(super) fn connect(&mut self, i: usize, link: &str) {
         if let Some(slot) = self.pairs[i].links.iter_mut().find(|l| l.is_empty()) {
             *slot = link.to_string();
         } else {
@@ -469,8 +516,13 @@ impl Draft {
         {
             return from;
         }
-        let link = self.fresh_link();
-        self.connect(from, &link);
+        let link = if let Some(existing) = self.unfinished_link(from) {
+            existing.to_string()
+        } else {
+            let link = self.fresh_link();
+            self.connect(from, &link);
+            link
+        };
         if let Some(i) = target {
             self.connect(i, &link);
             i
@@ -485,6 +537,56 @@ impl Draft {
             return;
         }
         self.connect(i, &self.ground.clone());
+    }
+    fn unfinished_link(&self, i: usize) -> Option<&str> {
+        let pin = &self.pairs[i];
+        if pin.kind != PairKind::Revolute || pin.loose() || !pin.has(&self.ground) {
+            return None;
+        }
+        let link = pin.links.iter().find(|l| **l != self.ground)?;
+        (self.pairs.iter().filter(|p| p.has(link)).count() == 1).then_some(link)
+    }
+
+    pub fn unused_support(&self, at: Option<&str>) -> Option<(usize, &str)> {
+        self.pairs.iter().enumerate().find_map(|(i, p)| {
+            if at.is_some_and(|name| name != p.name) {
+                return None;
+            }
+            let link = self.unfinished_link(i)?;
+            let shared = self.pairs.iter().enumerate().any(|(j, q)| {
+                i != j
+                    && q.name == p.name
+                    && q.kind == PairKind::Revolute
+                    && q.has(&self.ground)
+                    && !q.loose()
+                    && self.unfinished_link(j).is_none()
+            });
+            let used = self.drivers.iter().any(|l| l == link)
+                || self.groups.iter().flatten().any(|l| l == link)
+                || self.motion.contains_key(link)
+                || self.extras.iter().any(|e| e.owner == link)
+                || self.values.keys().any(|k| match k {
+                    Key::Start(l, _)
+                    | Key::Length(l)
+                    | Key::Heading(l)
+                    | Key::Offset(l)
+                    | Key::Between(l)
+                    | Key::Mass(l)
+                    | Key::Inertia(l)
+                    | Key::Moment(l)
+                    | Key::Radius(l, _)
+                    | Key::Angle(l, _) => l == link,
+                    Key::JointAngle(pair) => pair.links.iter().any(|l| l == link),
+                    _ => false,
+                });
+            (shared && !used).then_some((i, link))
+        })
+    }
+
+    pub fn remove_pair(&mut self, i: usize) {
+        let pair = self.pairs.remove(i);
+        self.groups.retain(|g| !g.iter().any(|l| pair.has(l)));
+        self.prune_values();
     }
     pub fn slider_at(&self, i: usize) -> Option<(usize, String)> {
         let pin = self.pairs.get(i)?;
@@ -621,6 +723,15 @@ impl Draft {
         for p in &mut self.pairs {
             if let Some(q) = pose.pairs.iter().find(|q| q.name.display() == p.name) {
                 p.xy = Some(q.state.display_xy().map(|x| x * 1000.0));
+            }
+        }
+        for bend in &mut self.bends {
+            if let Some(q) = pose
+                .pairs
+                .iter()
+                .find(|q| q.name.display() == bend.points[1])
+            {
+                bend.xy = Some(q.state.display_xy().map(|x| x * 1000.));
             }
         }
     }

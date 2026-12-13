@@ -37,6 +37,7 @@ impl Camera {
             .iter()
             .filter(|p| p.kind == PairKind::Revolute && review.pending_choice(d, &p.name).is_none())
             .filter_map(|p| p.xy)
+            .chain(d.bends.iter().filter_map(|b| b.xy))
             .chain(visible)
         {
             for k in 0..2 {
@@ -278,7 +279,14 @@ impl Editor {
         }
         self.escape();
         self.tool = tool;
-        if tool == Tool::Drive {
+        if tool == Tool::Slot {
+            self.page = Page::Geometry;
+            self.tail = selected.filter(|&i| self.draft.pairs[i].loose());
+            self.selected = self.tail.map(Selected::Joint);
+        } else if tool == Tool::Angle {
+            self.page = Page::Geometry;
+            self.selected = None;
+        } else if tool == Tool::Drive {
             self.page = Page::Geometry;
         }
         self.direction.focus = tool == Tool::Slider;
@@ -373,10 +381,14 @@ impl Editor {
         if self.draft.drivers[0] != link {
             self.review.change_driver(&mut self.draft, &link);
             self.draft.drivers[0] = link.clone();
-            self.draft.groups.clear();
-            self.draft
-                .values
-                .retain(|k, _| !matches!(k, Key::Branch(..)));
+            if self.draft.groups.is_empty()
+                || self.draft.groups.iter().flatten().any(|id| id == &link)
+            {
+                self.draft.groups.clear();
+                self.draft
+                    .values
+                    .retain(|k, _| !matches!(k, Key::Branch(..)));
+            }
         }
         self.selected = Some(Selected::Link(link));
         self.page = Page::Geometry;
@@ -393,9 +405,10 @@ impl Editor {
             .filter_map(|link| {
                 let (base, end) = self.review.driver_pair(&self.draft, &link)?;
                 let title = match (base.kind, end.kind) {
-                    (PairKind::Revolute, PairKind::Revolute) => {
-                        format!("Угол {}{}", base.name, end.name)
-                    }
+                    (PairKind::Revolute, PairKind::Revolute) => match self.draft.bend(&link) {
+                        Some(bend) => format!("Угол {}", bend.arm_name(0)),
+                        None => format!("Угол {}{}", base.name, end.name),
+                    },
                     (PairKind::Revolute, _) => format!("Угол звена {link}"),
                     (_, PairKind::Revolute) => format!("Ход ползуна {}", end.name),
                     _ => format!("Ход звена {link}"),
@@ -424,6 +437,14 @@ impl Editor {
         ui.spacing_mut().interact_size.y = 24.;
         if self.tool == Tool::Drive {
             ui.horizontal_wrapped(|ui| self.driver_bar(ui));
+            return;
+        }
+        if self.tool == Tool::Angle {
+            ui.horizontal_wrapped(|ui| self.angle_bar(ui));
+            return;
+        }
+        if self.tool == Tool::Slot {
+            ui.horizontal_wrapped(|ui| self.slot_bar(ui));
             return;
         }
         ui.horizontal(|ui| {
@@ -457,7 +478,7 @@ impl Editor {
     pub fn instruction(&self) -> &'static str {
         match self.tool {
             Tool::Link if self.tail.is_some() => {
-                "Щёлкните для следующего звена. Опора или ползун замкнут цепь. Esc — закончить."
+                "Продолжите цепь или замкните её опорой, ползуном или кулисой. Esc — закончить."
             }
             Tool::Link if self.draft.pairs.is_empty() => {
                 "Первый щелчок ставит опору O, следующие добавляют звенья."
@@ -467,6 +488,12 @@ impl Editor {
                 "Чтобы изменить длины звеньев, зажмите Alt и перетащите кружок шарнира. Для точного ввода щёлкните по размеру."
             }
             Tool::Ground => "Укажите шарнир или поставьте новую опору на поле.",
+            Tool::Slot => {
+                "Укажите шарнир и опору. Чтобы заменить ползун или звено у опоры, щёлкните по нему. Esc — закончить."
+            }
+            Tool::Angle => {
+                "Выберите два звена с общим шарниром на чертеже или в списке справа. Esc — отменить."
+            }
             Tool::Slider if self.direction.pin.is_some() => {
                 "Укажите направление оси или введите угол от +X. Enter — задать, Esc — отменить."
             }
@@ -502,7 +529,10 @@ impl Editor {
         if response.secondary_clicked() {
             self.escape()
         }
-        if self.direction.pin.is_none() && response.drag_started_by(egui::PointerButton::Primary) {
+        if !matches!(self.tool, Tool::Angle | Tool::Slot)
+            && self.direction.pin.is_none()
+            && response.drag_started_by(egui::PointerButton::Primary)
+        {
             self.drag = ui
                 .input(|s| s.pointer.press_origin())
                 .and_then(|pos| self.closest(rect, pos));
@@ -597,7 +627,9 @@ impl Editor {
         let hot = mouse
             .and_then(|p| self.closest(rect, p))
             .or(scene.slider_hit);
-        let hit = mouse.and_then(|p| scene.hits.iter().find(|(r, _)| r.contains(p)).cloned());
+        let hit = mouse
+            .filter(|_| !matches!(self.tool, Tool::Angle | Tool::Slot))
+            .and_then(|p| scene.hits.iter().find(|(r, _)| r.contains(p)).cloned());
         if let Some(pos) = mouse {
             let body = if self.tool == Tool::Drive
                 && let Some(i) = scene.slider_hit
@@ -627,7 +659,7 @@ impl Editor {
             };
             ui.ctx().set_cursor_icon(cursor);
             if hit.is_none()
-                && self.tool == Tool::Link
+                && matches!(self.tool, Tool::Link | Tool::Slot)
                 && let Some(i) = self.tail
                 && let Some(p) = self.draft.pairs[i].xy
             {
@@ -636,9 +668,36 @@ impl Editor {
                     .unwrap_or_else(|| self.snapped(ui, rect, pos));
                 let a = self.camera.screen(rect, p);
                 let b = self.camera.screen(rect, target);
-                painter.line_segment([a, b], Stroke::new(1.6, TEAL));
-                painter.circle_stroke(b, 6., Stroke::new(1.6, TEAL));
-                if a.distance(b) > 55. {
+                let slot = self.tool == Tool::Slot && !self.draft.pairs[i].has(&self.draft.ground);
+                let stroke = Stroke::new(1.8, TEAL);
+                if slot && a.distance(b) > 8. {
+                    let glyph = symbols::Symbols {
+                        p: &painter,
+                        stroke,
+                        scale: 1.,
+                    };
+                    let (at, base) = if self.slot.on_link { (a, b) } else { (b, a) };
+                    let u = (at - base).normalized();
+                    painter.line_segment([base, at + u * 48.], stroke);
+                    glyph.carriage(at, u, false);
+                    if hot.is_none() {
+                        glyph.support(
+                            b,
+                            if self.slot.on_link {
+                                -u
+                            } else {
+                                -u.rot90() * u.x.signum()
+                            },
+                        );
+                    }
+                    for pt in [a, b] {
+                        glyph.pin(pt, 7., Color32::WHITE);
+                    }
+                } else {
+                    painter.line_segment([a, b], stroke);
+                    painter.circle_stroke(b, 6., stroke);
+                }
+                if !slot && a.distance(b) > 55. {
                     painter.text(
                         a.lerp(b, 0.5) + vec2(0., -15.),
                         Align2::CENTER_CENTER,
@@ -727,7 +786,9 @@ impl Editor {
             self.finish(i, self.tool);
             return;
         }
-        if self.draft.pairs.is_empty() && matches!(self.tool, Tool::Ground | Tool::Link) {
+        if self.draft.pairs.is_empty()
+            && matches!(self.tool, Tool::Ground | Tool::Link | Tool::Slot)
+        {
             self.camera.center[0] -= xy[0];
             self.camera.center[1] -= xy[1];
             xy = [0., 0.];
@@ -743,6 +804,12 @@ impl Editor {
                     self.select_driver(link);
                 }
             }
+            Tool::Angle => {
+                if let Some((link, _)) = body {
+                    self.pick_angle_arm(&link);
+                }
+            }
+            Tool::Slot => self.slot_click(hot, body.as_ref().map(|(l, _)| l.as_str()), xy),
             Tool::Point | Tool::Force => {
                 let Some((l, hit)) = body else { return };
                 let force = self.tool == Tool::Force;
@@ -874,6 +941,7 @@ impl Editor {
     }
     fn move_joint(&mut self, i: usize, xy: XY) {
         let name = self.draft.pairs[i].name.clone();
+        let previous = self.draft.pairs[i].xy;
         let mut incident = BTreeSet::new();
         for p in &mut self.draft.pairs {
             if p.name == name {
@@ -890,7 +958,26 @@ impl Editor {
             let other = d.pairs.iter().position(|q| q.has(&l) && q.name != name);
             let Some(j) = other else { continue };
             let q = &d.pairs[j];
-            if d.values.contains_key(&Key::Radius(l.clone(), name.clone())) {
+            if let Some(bend) = d.bend(&l).cloned() {
+                let (Some(base), Some(old)) = (q.xy, previous) else {
+                    continue;
+                };
+                let scale = distance(base, xy) / distance(base, old);
+                if !scale.is_finite() || scale <= 0. {
+                    continue;
+                }
+                for k in [bend.length(0), bend.length(1)] {
+                    if let Some(length) = self.review.value(d, &k).and_then(number) {
+                        d.values.insert(k, decimal(length * scale));
+                    }
+                }
+                let k = bend.heading(0);
+                if let Some(angle) = self.review.value(d, &k).and_then(number) {
+                    let delta = bearing(base, xy) - bearing(base, old);
+                    d.values
+                        .insert(k, decimal((angle + delta).rem_euclid(360.)));
+                }
+            } else if d.values.contains_key(&Key::Radius(l.clone(), name.clone())) {
                 attachments.push(l);
             } else if q.kind == PairKind::Prismatic && q.has(&d.ground) {
                 let t = d.value(&Key::Guide(q.name.clone())).to_radians();

@@ -43,14 +43,14 @@ impl Editor {
             return Err(format!("Версия эскиза {} не поддерживается.", file.version));
         }
         let d = file.data;
+        let invalid_xy =
+            |xy: Option<XY>| xy.is_some_and(|p| p.iter().any(|x| !x.is_finite() || x.abs() > 1e30));
         if d.pairs.iter().any(|p| {
-            !matches!(p.kind, PairKind::Revolute | PairKind::Prismatic)
-                || p.xy
-                    .is_some_and(|xy| xy.iter().any(|x| !x.is_finite() || x.abs() > 1e30))
-        }) || d
-            .extras
-            .iter()
-            .any(|p| matches!(p.kind, PairKind::Revolute | PairKind::Prismatic))
+            !matches!(p.kind, PairKind::Revolute | PairKind::Prismatic) || invalid_xy(p.xy)
+        }) || d.bends.iter().any(|b| invalid_xy(b.xy))
+            || d.extras
+                .iter()
+                .any(|p| matches!(p.kind, PairKind::Revolute | PairKind::Prismatic))
         {
             return Err("Повреждены пары или координаты эскиза.".into());
         }

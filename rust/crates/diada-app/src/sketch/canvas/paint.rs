@@ -242,7 +242,13 @@ impl Scene {
         if radius < 12. {
             return;
         }
-        let sweep = degrees % 360.;
+        let sweep = if matches!(key, Key::JointAngle(_) | Key::Bend(_))
+            && (b - a).rot90().dot(d - a) < 0.
+        {
+            -degrees
+        } else {
+            degrees
+        } % 360.;
         let start = -f64::from((b - a).angle()).to_degrees();
         let middle = symbols::axis(start + sweep * 0.5);
         let (points, anchor) = if sweep.abs() == 90. {
@@ -275,6 +281,61 @@ impl Scene {
             anchor,
             offset * 31.,
             TEAL,
+        );
+    }
+
+    fn bent_link(
+        &mut self,
+        p: &Painter,
+        points: [Pos2; 3],
+        bend: &joint_angle::Bend,
+        color: Color32,
+        selected: bool,
+        sizes: Option<[Option<&str>; 2]>,
+    ) {
+        let [a, b, c] = points;
+        if selected {
+            p.line(points.to_vec(), Stroke::new(9., PALE));
+        }
+        p.line(points.to_vec(), Stroke::new(2.8, color));
+        let mut label = None;
+        for (i, [u, v, other]) in [[a, b, c], [b, c, a]].into_iter().enumerate() {
+            self.line(u, v, 4.);
+            self.bodies.push((u, v, bend.link.clone()));
+            let normal = (v - u).normalized().rot90();
+            let outside = if normal.dot(other - u) > 0. {
+                -normal
+            } else {
+                normal
+            };
+            let mid = u.lerp(v, 0.5);
+            if label.is_none_or(|(size, _, _)| size < u.distance(v)) {
+                label = Some((u.distance(v), mid, -outside));
+            }
+            if let Some(sizes) = sizes {
+                let key = bend.length(i);
+                let value = sizes[i];
+                self.label(
+                    p,
+                    format!("{} мм", value.map_or_else(|| "?".to_string(), short)),
+                    Some(key),
+                    mid,
+                    outside * 40.,
+                    if value.is_some() { TEAL } else { WARN },
+                );
+            }
+        }
+        if let Some((_, mid, inside)) = label {
+            self.label(p, bend.link.clone(), None, mid, inside * 20., color);
+        }
+        self.point(p, b, color);
+        self.label(
+            p,
+            bend.points[1].clone(),
+            None,
+            b,
+            ((b - a).normalized() + (b - c).normalized()).normalized() * 26.,
+            INK,
         );
     }
 
@@ -422,7 +483,7 @@ impl Editor {
             }
             if empty
                 && let Some(pt) = mouse
-                && matches!(self.tool, Tool::Link | Tool::Ground)
+                && matches!(self.tool, Tool::Link | Tool::Ground | Tool::Slot)
             {
                 for dir in [Vec2::X, Vec2::Y] {
                     p.line_segment([pt - dir * 18., pt + dir * 18.], Stroke::new(1.2, TEAL));
@@ -442,7 +503,8 @@ impl Editor {
             scene.axes(p, rect, origin);
         }
         let d = &self.draft;
-        let dimensions = self.dimensions && self.tool != Tool::Drive;
+        let dimensions =
+            self.dimensions && !matches!(self.tool, Tool::Drive | Tool::Angle | Tool::Slot);
         let hovered = mouse.and_then(|m| self.closest(rect, m));
         let rotating_pin = aim.and_then(|a| a.pin.index());
         let rotating = rotating_pin.and_then(|i| d.slider_at(i));
@@ -559,21 +621,40 @@ impl Editor {
                     .sort_by_key(|(j, _)| base.iter().position(|p| p.name == j.name).unwrap_or(2));
             }
             let active = d.drivers.contains(&l);
-            let selected = match &self.selected {
-                Some(
-                    Selected::Link(k)
-                    | Selected::Parameter(
-                        Key::Length(k)
-                        | Key::Offset(k)
-                        | Key::Start(k, _)
-                        | Key::Angle(k, _)
-                        | Key::Radius(k, _),
-                    ),
-                ) => *k == l,
-                Some(Selected::Joint(i)) => d.pairs.get(*i).is_some_and(|q| q.has(&l)),
-                _ => false,
-            };
+            let selected = self.angle.contains(&l)
+                || match &self.selected {
+                    Some(
+                        Selected::Link(k)
+                        | Selected::Parameter(
+                            Key::Length(k)
+                            | Key::Offset(k)
+                            | Key::Start(k, _)
+                            | Key::Angle(k, _)
+                            | Key::Radius(k, _)
+                            | Key::Bend(k)
+                            | Key::Arm(k, _)
+                            | Key::ArmHeading(k, _),
+                        ),
+                    ) => *k == l,
+                    Some(Selected::Parameter(Key::JointAngle(pair))) => pair.links.contains(&l),
+                    Some(Selected::Joint(i)) => d.pairs.get(*i).is_some_and(|q| q.has(&l)),
+                    _ => false,
+                };
             let color = if active { TEAL } else { INK };
+            if let Some(bend) = d.bend(&l) {
+                let [a, b, c] = &bend.points;
+                if let (Some(a), Some(b), Some(c)) = (d.xy(a), d.xy(b), d.xy(c)) {
+                    let [a, b, c] = [a, b, c].map(view);
+                    let sizes =
+                        dimensions.then(|| [0, 1].map(|i| self.review.value(d, &bend.length(i))));
+                    scene.bent_link(p, [a, b, c], bend, color, selected, sizes);
+                    let key = bend.angle();
+                    if dimensions && let Some(value) = self.review.value(d, &key) {
+                        scene.arm_angle(p, [b, a, c], key, value);
+                    }
+                    continue;
+                }
+            }
             if joints.len() >= 2 {
                 let (a, b) = (joints[0].1, joints[1].1);
                 if selected && aim.is_none() {
@@ -655,6 +736,42 @@ impl Editor {
             }
         }
 
+        if dimensions {
+            for (key, value) in &d.values {
+                if let Key::JointAngle(pair) = key
+                    && let Some([a, b, c]) = pair.points(d)
+                    && let (Some(a), Some(b), Some(c)) = (d.xy(&a), d.xy(&b), d.xy(&c))
+                {
+                    scene.arm_angle(p, [view(b), view(a), view(c)], key.clone(), value);
+                }
+            }
+        }
+        if let Some(pair) = &self.angle.pair
+            && let Some([a, b, c]) = pair.points(d)
+            && let (Some(from), Some(at), Some(to)) = (d.xy(&a), d.xy(&b), d.xy(&c))
+            && let Some(degrees) = number(&self.angle.degrees).filter(|v| (0. ..=180.).contains(v))
+        {
+            let heading = bearing(from, at) + joint_angle::deflection(degrees, pair.clockwise);
+            let arm = self
+                .review
+                .value(d, &Key::Length(pair.links[1].clone()))
+                .and_then(number)
+                .unwrap_or_else(|| distance(at, to));
+            let tip = view(at) + symbols::axis(heading) * arm as f32 * self.camera.scale;
+            p.extend(egui::Shape::dashed_line(
+                &[view(at), tip],
+                Stroke::new(2.4, TEAL),
+                8.,
+                4.,
+            ));
+            p.circle_stroke(tip, PIN_RADIUS, Stroke::new(2., TEAL));
+            scene.arm_angle(
+                p,
+                [view(at), view(from), tip],
+                Key::JointAngle(pair.clone()),
+                &self.angle.degrees,
+            );
+        }
         let mut guides = BTreeSet::new();
         let mut sleeves = Vec::new();
         for guide in d
@@ -682,6 +799,21 @@ impl Editor {
             let angle_key = Key::Guide(guide.name.clone());
             let angle = self.review.value(d, &angle_key).and_then(number);
             let grounded = guide.has(&d.ground);
+            let slot = d.slot(guide);
+            let slot_geometry = slot.as_ref().and_then(|slot| {
+                let groups = if d.groups.is_empty() {
+                    &self.review.groups
+                } else {
+                    &d.groups
+                };
+                let fixed = (view(slot.support.xy?), slot.fixed_link);
+                let moving = (view(slot.pin.xy?), slot.moving_link);
+                Some(if slot.on_link(groups) {
+                    [moving, fixed]
+                } else {
+                    [fixed, moving]
+                })
+            });
             let theta = if grounded {
                 angle.unwrap_or_default().to_radians()
             } else {
@@ -691,7 +823,14 @@ impl Editor {
                     .and_then(|m| m.pairs.iter().find(|q| q.name.display() == guide.name))
                     .map_or(0., |q| q.state.fi.load_extended().to_display_f64())
             };
-            let u = vec2(theta.cos() as f32, -theta.sin() as f32);
+            let u = if self.review.pose.is_none()
+                && let Some([(at, _), (other, _)]) = slot_geometry
+                && at.distance(other) > 0.1
+            {
+                (at - other).normalized()
+            } else {
+                vec2(theta.cos() as f32, -theta.sin() as f32)
+            };
             let n = vec2(-u.y, u.x);
             let a = view(xy);
             let pin = candidate.map_or(a, |(_, x)| view(x));
@@ -701,7 +840,7 @@ impl Editor {
                 .as_ref()
                 .and_then(|s| s.nodes.iter().find(|q| q.name == guide.name));
             let center = solved.map_or_else(
-                || a + u * (pin - a).dot(u),
+                || slot_geometry.map_or_else(|| a + u * (pin - a).dot(u), |[(at, _), _]| at),
                 |n| view(millimetres(n.position)),
             );
             let driver = candidate
@@ -713,7 +852,10 @@ impl Editor {
                 (grounded && angle.is_some() && (self.tool != Tool::Drive || movement.is_some()))
                     .then(|| scene.arrow_start(rect, center, direction));
             if grounded
-                && matches!(self.tool, Tool::Slider | Tool::Select | Tool::Drive)
+                && matches!(
+                    self.tool,
+                    Tool::Slider | Tool::Select | Tool::Drive | Tool::Slot
+                )
                 && let (Some((l, _)), Some(mouse)) = (candidate, mouse)
             {
                 let delta = mouse - center;
@@ -732,7 +874,19 @@ impl Editor {
                         .position(|p| p.kind == PairKind::Revolute && p.has(l));
                 }
             }
-            if solved.is_none() && center.distance(pin) > 3. {
+            if let Some([_, (base, bar)]) = slot_geometry {
+                let along = (center - base).dot(u);
+                if along.abs() > 0.1 {
+                    let end = center + u * along.signum() * 48.;
+                    let start = if solved.is_none() { base } else { center };
+                    p.line_segment([start, end], Stroke::new(2.5, INK));
+                    scene.bodies.push((start, end, bar.into()));
+                    scene.line(start, end, 2.5);
+                    if solved.is_none() && numbered.insert(bar.into()) {
+                        scene.label(p, bar.into(), None, base.lerp(center, 0.5), n * 18., INK);
+                    }
+                }
+            } else if solved.is_none() && center.distance(pin) > 3. {
                 p.line_segment([center, pin], Stroke::new(3., INK));
                 scene.line(center, pin, 3.);
             }
@@ -788,6 +942,7 @@ impl Editor {
                 })?;
                 Some(m.links[g.link_a.0].name.display())
             });
+            let sleeve = sleeve.or_else(|| slot_geometry.map(|[(_, block), _]| block.to_owned()));
             if sleeve.is_some() {
                 sleeves.push((center, u));
             }
@@ -832,7 +987,25 @@ impl Editor {
                 }
             }
             let edge = center + n * if grounded { 20. } else { 16. };
-            scene.label(p, guide.name.clone(), None, edge, n * 23., INK);
+            if let Some([_, (base, _)]) = slot_geometry {
+                let end = u * (center - base).dot(u).signum();
+                let normal = n * u.x.signum();
+                let label = scene.label(
+                    p,
+                    guide.name.clone(),
+                    None,
+                    center + end * 27. + normal * 16.,
+                    end * 5. + normal * 19.,
+                    INK,
+                );
+                label.alternate_anchors = vec![
+                    center - end * 28. + normal * 16.,
+                    center + end * 27. - normal * 16.,
+                    center - end * 28. - normal * 16.,
+                ];
+            } else {
+                scene.label(p, guide.name.clone(), None, edge, n * 23., INK);
+            }
             if dimensions && grounded {
                 let k = if angle.is_some() && n.x.abs() < 1e-6 {
                     Some(Key::Y(guide.name.clone()))
@@ -979,6 +1152,11 @@ impl Editor {
         if let Some(pose) = &self.review.pose {
             let mut forces = Vec::new();
             for (index, q) in pose.pairs.iter().enumerate() {
+                if q.kind == PairKind::Point
+                    && d.bends.iter().any(|b| b.points[1] == q.name.display())
+                {
+                    continue;
+                }
                 let col = match q.kind {
                     PairKind::Point => TEAL,
                     PairKind::MassCenter => INK,

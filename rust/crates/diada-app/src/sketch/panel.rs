@@ -168,6 +168,9 @@ impl Editor {
                     );
                 }
                 if tab.clicked() {
+                    if self.tool == Tool::Angle && page != Page::Geometry {
+                        self.escape();
+                    }
                     self.page = page;
                     self.inline = None;
                 }
@@ -178,12 +181,18 @@ impl Editor {
         ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .id_salt(("sheet", self.page as u8, self.tool == Tool::Drive))
+                .id_salt((
+                    "sheet",
+                    self.page as u8,
+                    self.tool == Tool::Drive,
+                    self.tool == Tool::Angle,
+                ))
                 .max_height(height)
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     match self.page {
                         Page::Geometry if self.tool == Tool::Drive => self.driver_fields(ui),
+                        Page::Geometry if self.tool == Tool::Angle => self.angle_fields(ui),
                         Page::Geometry => self.geometry(ui),
                         Page::Pairs => self.pairs(ui),
                         Page::Loads => self.loads(ui),
@@ -194,7 +203,9 @@ impl Editor {
         if self.draft.pairs.is_empty() && self.initial.pairs.is_empty() {
             return None;
         }
-        let color = if self.direction.invalid() {
+        let color = if self.tool == Tool::Angle {
+            MUTED
+        } else if self.direction.invalid() {
             WARN
         } else if self.direction.pin.is_some() {
             MUTED
@@ -212,6 +223,7 @@ impl Editor {
                 .first()
                 .map_or_else(|| self.review.missing.first(), |(k, _)| k.as_ref());
             if let Some(key) = key
+                && self.tool != Tool::Angle
                 && self.direction.pin.is_none()
                 && !self.direction.invalid()
                 && self.paste_error.is_none()
@@ -242,7 +254,21 @@ impl Editor {
             if ui.add_enabled(self.can_calculate(), calc).clicked() {
                 intent = Some(Intent::Calculate);
             }
-            if ui
+            if self.tool != Tool::Angle
+                && let Some((i, link)) = self.draft.unused_support(None)
+            {
+                let pin = &self.draft.pairs[i];
+                let label = format!("Убрать {} {}–{}", pin.name, pin.links[0], pin.links[1]);
+                if ui
+                    .button(label)
+                    .on_hover_text(format!(
+                        "Звено {link} имеет только один шарнир. Удалить эту строку."
+                    ))
+                    .clicked()
+                {
+                    self.remove_row(i);
+                }
+            } else if ui
                 .add_enabled(
                     ok,
                     egui::Button::new("Применить").min_size(egui::vec2(90., 30.)),
@@ -296,8 +322,13 @@ impl Editor {
                 _ => format!("Ход от {} вдоль направляющей", base.name),
             };
             section(ui, &format!("Ведущее звено {link}"));
-            ui.label(description);
-            let key = Key::Start(link.clone(), rotation);
+            let key = if let Some(bend) = self.draft.bend(&link) {
+                ui.label(format!("Угол {} от положительной оси X", bend.arm_name(0)));
+                bend.heading(0)
+            } else {
+                ui.label(description);
+                Key::Start(link.clone(), rotation)
+            };
             let start = self.review.value(&self.draft, &key).and_then(number);
             let mut motion = self.draft.motion_for(&link, rotation);
             let before = motion.clone();
@@ -367,7 +398,14 @@ impl Editor {
                 self.new_coordinate();
             }
         });
-        let names = self.draft.coordinate_names();
+        let mut names = self.draft.coordinate_names();
+        for bend in &self.draft.bends {
+            let after = names
+                .iter()
+                .position(|(name, _)| *name == bend.points[0])
+                .map_or(names.len(), |i| i + 1);
+            names.insert(after, (bend.points[1].clone(), PairKind::Point));
+        }
         let preview = self.preview_axis();
         egui::Grid::new("xy_data").spacing([6., 4.]).show(ui, |ui| {
             heading(ui, "Пара", first);
@@ -377,6 +415,8 @@ impl Editor {
             for (name, kind) in names {
                 let label = if kind == PairKind::Prismatic {
                     format!("{name}₁ · ось")
+                } else if kind == PairKind::Point {
+                    format!("{name} · изгиб")
                 } else {
                     name.clone()
                 };
@@ -392,7 +432,10 @@ impl Editor {
                 if row.clicked()
                     && let Some(i) = self.draft.pairs.iter().position(|p| p.name == name)
                 {
-                    if self.tool == Tool::Slider
+                    if self.tool == Tool::Slot {
+                        let xy = self.draft.pairs[i].xy.unwrap_or_default();
+                        self.slot_click(Some(self.slider_pin(i).unwrap_or(i)), None, xy);
+                    } else if self.tool == Tool::Slider
                         && let Some(pin) = self.slider_pin(i)
                     {
                         self.finish(pin, Tool::Slider);
@@ -454,9 +497,35 @@ impl Editor {
                 .show(ui, |ui| {
                     heading(ui, "Звено", first);
                     heading(ui, "Длина, мм", cell);
-                    heading(ui, "Угол, °", cell);
+                    heading(ui, "Угол от X, °", cell);
                     ui.end_row();
                     for l in lengths {
+                        if let Some(bend) = self.draft.bend(&l).cloned() {
+                            for i in 0..2 {
+                                let active = self.selected == Some(Selected::Link(l.clone()));
+                                if ui
+                                    .selectable_label(
+                                        active,
+                                        format!("{l}    {}", bend.arm_name(i)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.selected = Some(Selected::Link(l.clone()));
+                                }
+                                self.cell(ui, bend.length(i), cell, None);
+                                if i == 0 {
+                                    self.cell(ui, bend.heading(i), cell, None);
+                                } else {
+                                    let val = self
+                                        .review
+                                        .value(&self.draft, &bend.heading(i))
+                                        .map_or_else(|| "?".into(), short);
+                                    ui.colored_label(TEAL, val);
+                                }
+                                ui.end_row();
+                            }
+                            continue;
+                        }
                         let phi = if self.draft.drivers.contains(&l) {
                             Key::Start(l.clone(), true)
                         } else {
@@ -504,7 +573,37 @@ impl Editor {
                     }
                 });
         }
-        let rest = params
+        for (i, bend) in self.draft.bends.clone().iter().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(bend.label());
+                self.cell(ui, bend.angle(), 64., None);
+                ui.label("°");
+                angle_tool::turn_buttons(ui, &mut self.draft.bends[i].clockwise);
+            });
+        }
+        let angles = self
+            .draft
+            .values
+            .keys()
+            .filter(|k| matches!(k, Key::JointAngle(_)))
+            .cloned()
+            .collect::<Vec<_>>();
+        for k in angles {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(k.label(&self.draft))
+                    .on_hover_text("Угол в начальном положении. Шарнир подвижен.");
+                self.cell(ui, k.clone(), 64., None);
+                ui.label("°");
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Убрать начальный угол")
+                    .clicked()
+                {
+                    self.draft.values.remove(&k);
+                }
+            });
+        }
+        let mut rest = params
             .iter()
             .filter(|k| {
                 matches!(
@@ -514,6 +613,41 @@ impl Editor {
             })
             .cloned()
             .collect::<Vec<_>>();
+        for i in 0..self.draft.pairs.len() {
+            let guide = &self.draft.pairs[i];
+            let Some(slot) = self.draft.slot(guide) else {
+                continue;
+            };
+            section(ui, &format!("Кулиса {}", guide.name));
+            let groups = if self.draft.groups.is_empty() {
+                &self.review.groups
+            } else {
+                &self.draft.groups
+            };
+            let current = slot.on_link(groups);
+            let mut on_link = current;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Камень");
+                option(
+                    ui,
+                    &mut on_link,
+                    false,
+                    &format!("На опоре {}", slot.support.name),
+                );
+                option(
+                    ui,
+                    &mut on_link,
+                    true,
+                    &format!("В шарнире {}", slot.pin.name),
+                );
+            });
+            let offsets = [slot.moving_link, slot.fixed_link].map(|l| Key::Offset(l.to_owned()));
+            rest.retain(|k| !offsets.contains(k));
+            self.show_params(ui, offsets.to_vec(), None);
+            if on_link != current {
+                self.draft.slot_order(i, on_link);
+            }
+        }
         if !rest.is_empty() {
             section(ui, "Направляющие");
             self.show_params(ui, rest, preview.as_ref());
@@ -706,8 +840,17 @@ impl Editor {
             }
         });
         section(ui, "Кинематические пары");
+        for bend in &self.draft.bends {
+            ui.label(format!(
+                "{} — одно звено {}. В {} нет шарнира.",
+                bend.points.concat(),
+                bend.link,
+                bend.points[1]
+            ));
+        }
         let mut remove = None;
         let mut rename = None;
+        let unused = self.draft.unused_support(None).map(|(i, _)| i);
         egui::Grid::new("sketch-pairs")
             .spacing([7., 5.])
             .striped(true)
@@ -739,10 +882,10 @@ impl Editor {
                     if a.has_focus() || b.has_focus() || c.has_focus() || kind.response.clicked() {
                         self.selected = Some(Selected::Joint(i));
                     }
-                    if selected {
+                    if selected || unused == Some(i) {
                         ui.painter().line_segment(
                             [a.rect.left_bottom(), c.rect.right_bottom()],
-                            egui::Stroke::new(1.5, TEAL),
+                            egui::Stroke::new(1.5, if unused == Some(i) { WARN } else { TEAL }),
                         );
                     }
                     if ui
@@ -820,6 +963,13 @@ impl Editor {
                     ui.small("Звено");
                     ui.end_row();
                     for (i, e) in self.draft.extras.iter_mut().enumerate() {
+                        if self.draft.bends.iter().any(|b| b.points[1] == e.name) {
+                            ui.label("Изгиб");
+                            ui.label(&e.name);
+                            ui.label(&e.owner);
+                            ui.end_row();
+                            continue;
+                        }
                         if !self.draft.forces && e.kind != PairKind::Point {
                             continue;
                         }
@@ -891,7 +1041,12 @@ impl Editor {
             .review
             .params
             .iter()
-            .filter(|k| matches!(k, Key::Radius(..) | Key::Angle(..)) || k.load(&self.draft))
+            .filter(|k| match k {
+                Key::Radius(l, p) | Key::Angle(l, p) => {
+                    self.draft.bend(l).is_none_or(|b| b.points[1] != *p)
+                }
+                _ => k.load(&self.draft),
+            })
             .cloned()
             .partition(|k| matches!(k, Key::Radius(..) | Key::Angle(..)));
         if !points.is_empty() {

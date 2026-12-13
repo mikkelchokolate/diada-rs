@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "data": {
+    "pairs": [
+      {"name":"O","kind":"Revolute","links":["0","2"],"xy":[0,0]},
+      {"name":"B","kind":"Revolute","links":["2","4"],"xy":[579.227965,405.579788]},
+      {"name":"C","kind":"Prismatic","links":["4","5"],"xy":[634.9,130.3]},
+      {"name":"D","kind":"Revolute","links":["5","0"],"xy":[634.9,130.3]}
+    ],
+    "ground": "0",
+    "drivers": ["2"],
+    "positions": 72,
+    "motion": {
+      "2": {"rotational":true,"rate":"1","acceleration":"0","step":"5"}
+    },
+    "groups": [["5","4"]],
+    "bends": [{"link":"2","points":["O","A","B"],"clockwise":true}],
+    "values": [
+      [{"X":"O"},"0"],
+      [{"Y":"O"},"0"],
+      [{"X":"D"},"634.9"],
+      [{"Y":"D"},"130.3"],
+      [{"Arm":["2",0]},"500"],
+      [{"Arm":["2",1]},"500"],
+      [{"ArmHeading":["2",0]},"80"],
+      [{"Bend":"2"},"90"],
+      [{"Offset":"4"},"0"],
+      [{"Offset":"5"},"0"]
+    ],
+    "forces": false,
+    "extras": [{"name":"A","owner":"2","kind":"Point"}]
+  }
+}

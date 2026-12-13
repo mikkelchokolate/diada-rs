@@ -51,6 +51,22 @@ impl Icon<'_> {
                 }
             }
             Tool::Link => link(pt(-19., 11.), pt(19., -11.)),
+            Tool::Angle => {
+                let at = pt(-19., 12.);
+                let ends = [pt(21., 12.), pt(3., -17.)];
+                p.line(vec![ends[0], at, ends[1]], line);
+                let sweep = (ends[1] - at).angle();
+                p.line(
+                    (0..=12)
+                        .map(|i| at + Vec2::angled(sweep * i as f32 / 12.) * 19. * k)
+                        .collect(),
+                    motion,
+                );
+                for end in ends {
+                    glyph.pin(end, 4., self.paper);
+                }
+                p.circle_filled(at, 3.3 * k, accent);
+            }
             Tool::Ground => {
                 let at = pt(0., -11.);
                 let support = Symbols {
@@ -72,6 +88,24 @@ impl Icon<'_> {
                 slider.carriage(center, u, true);
                 slider.pin(center, 8.2, self.paper);
                 symbols::arrow(p, center + u * 17. * k, center + u * 34. * k, motion);
+            }
+            Tool::Slot => {
+                let center = pt(5., -1.);
+                let u = (center - pt(-23., -15.)).normalized();
+                let sleeve = Symbols {
+                    scale: 0.53 * k,
+                    stroke: Stroke::new(1.8 * k, ink),
+                    p,
+                };
+                Symbols {
+                    scale: 0.82 * k,
+                    ..sleeve
+                }
+                .support(center, Vec2::Y);
+                p.line_segment([pt(-23., -15.), center + u * 25. * k], motion);
+                sleeve.carriage(center, u, false);
+                glyph.pin(pt(-23., -15.), 4., self.paper);
+                glyph.pin(center, 4., self.paper);
             }
             Tool::Drive if !driver.rotational => {
                 let center = pt(0., 4.);
@@ -152,6 +186,16 @@ impl Editor {
                 "Поставить ползун на поле или на конце звена. Двойной щелчок по каретке меняет направление оси.",
             ),
             (
+                Tool::Slot,
+                "Кулиса",
+                "Провести кулису от шарнира до опоры или заменить ползун либо звено у опоры",
+            ),
+            (
+                Tool::Angle,
+                "Угол",
+                "Выбрать два звена с общим шарниром и задать угол между ними",
+            ),
+            (
                 Tool::Drive,
                 "Ведущее звено",
                 "Выберите, что задавать при расчёте — угол звена или ход ползуна.",
@@ -189,7 +233,7 @@ impl Editor {
                 egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, text)
             });
             let painter = ui.painter();
-            if matches!(tool, Tool::Link | Tool::Drive | Tool::Point) {
+            if matches!(tool, Tool::Link | Tool::Angle | Tool::Point) {
                 let top = r.left_top() + vec2(-gap * 0.5, 9.);
                 painter.line_segment(
                     [top, top + vec2(0., h - 18.)],

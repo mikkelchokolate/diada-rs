@@ -1,8 +1,11 @@
+mod angle_tool;
 mod compile;
+mod joint_angle;
 mod model;
 mod parameters;
 mod project;
 mod resolve;
+mod slot;
 mod structure;
 
 #[cfg(test)]
@@ -27,6 +30,14 @@ const MUTED: Color32 = Color32::from_rgb(80, 100, 115);
 const WARN: Color32 = Color32::from_rgb(158, 72, 16);
 const RED: Color32 = Color32::from_rgb(176, 52, 43);
 
+fn option(ui: &mut egui::Ui, value: &mut bool, target: bool, name: &str) {
+    let active = *value == target;
+    let label = RichText::new(name).color(if active { Color32::WHITE } else { INK });
+    if ui.selectable_label(active, label).clicked() {
+        *value = target;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Geometry,
@@ -37,8 +48,10 @@ enum Page {
 enum Tool {
     Select,
     Link,
+    Angle,
     Ground,
     Slider,
+    Slot,
     Drive,
     Point,
     Force,
@@ -97,6 +110,8 @@ pub struct Editor {
     coalesce: Option<egui::Id>,
     tool: Tool,
     direction: Direction,
+    slot: slot::SlotTool,
+    angle: angle_tool::AngleTool,
     tail: Option<usize>,
     selected: Option<Selected>,
     inline: Option<(Key, egui::Rect)>,
@@ -161,6 +176,8 @@ impl Editor {
             coalesce: None,
             tool,
             direction: Direction::default(),
+            slot: Default::default(),
+            angle: Default::default(),
             tail: None,
             selected: None,
             inline: None,
@@ -207,7 +224,23 @@ impl Editor {
                 })
             {
                 if saved.start != field.start {
-                    self.draft.set_input(field);
+                    if let Some(bend) = self.draft.bend(&field.name)
+                        && let (Some(old), Some(new), Some(heading)) = (
+                            number(&saved.start),
+                            number(&field.start),
+                            self.review
+                                .value(&self.draft, &bend.heading(0))
+                                .and_then(number),
+                        )
+                    {
+                        self.draft.values.insert(
+                            bend.heading(0),
+                            decimal((heading + new - old).rem_euclid(360.)),
+                        );
+                        self.draft.set_motion(field);
+                    } else {
+                        self.draft.set_input(field);
+                    }
                 } else if saved.motion != field.motion {
                     self.draft.set_motion(field);
                 }
@@ -252,6 +285,14 @@ impl Editor {
     pub fn capture(&mut self, view: &str) {
         match view {
             "sketch-slider" => self.preview_example(true),
+            "sketch-slot" | "sketch-slot-ground" | "sketch-slot-moving" => {
+                self.choose(Tool::Slot);
+                if view != "sketch-slot" {
+                    self.slot.on_link = view == "sketch-slot-moving";
+                    self.slot_click(None, Some("3"), [0.; 2]);
+                    self.refresh();
+                }
+            }
             "sketch-guide" => {
                 self.preview_example(true);
                 self.choose(Tool::Slider);
@@ -323,17 +364,36 @@ impl Editor {
             }
             "sketch-pairs" => self.page = Page::Pairs,
             "sketch-loads" => self.page = Page::Loads,
+            "sketch-angle" | "sketch-joined" | "sketch-initial-angle" => {
+                self.choose(Tool::Angle);
+                for link in self.draft.links() {
+                    if self.draft.rod(&link).is_some() {
+                        self.pick_angle_arm(&link);
+                        if self.angle.pair.is_some() {
+                            break;
+                        }
+                    }
+                }
+                if view != "sketch-angle" {
+                    if view == "sketch-initial-angle" {
+                        self.angle.initial_only = true;
+                        self.angle.degrees = "150".into();
+                    }
+                    self.apply_angle();
+                    self.refresh();
+                }
+            }
             _ => {}
         }
     }
     pub fn valid(&self) -> bool {
-        self.direction.pin.is_none() && self.review.ready.is_some()
+        self.direction.pin.is_none() && self.angle.pair.is_none() && self.review.ready.is_some()
     }
     pub fn can_calculate(&self) -> bool {
         self.valid() && self.review.missing.is_empty() && self.review.warning.is_none()
     }
     pub fn committed(&self) -> Option<(LoadedDialogue, Vec<InputFields>)> {
-        if self.direction.pin.is_some() {
+        if self.direction.pin.is_some() || self.angle.pair.is_some() {
             return None;
         }
         Some((self.review.ready.clone()?, self.review.inputs.clone()))
@@ -398,6 +458,8 @@ impl Editor {
         self.tool = Tool::Select;
         self.tail = None;
         self.direction = Direction::default();
+        self.slot = Default::default();
+        self.angle = Default::default();
         self.inline = None;
         self.drag = None;
         self.focus = false;
@@ -414,6 +476,12 @@ impl Editor {
         self.refresh();
     }
     pub fn status(&self) -> String {
+        if self.tool == Tool::Slot {
+            return self.slot_status();
+        }
+        if self.tool == Tool::Angle {
+            return self.angle.status(&self.draft);
+        }
         if self.tool == Tool::Slider {
             if self.direction.invalid() {
                 return "Введите угол от −36 000° до 36 000°.".into();
@@ -467,9 +535,7 @@ impl Editor {
         if i >= self.draft.pairs.len() {
             return;
         }
-        self.draft.pairs.remove(i);
-        self.draft.groups.clear();
-        self.draft.prune_values();
+        self.draft.remove_pair(i);
         self.selected = None;
         self.escape();
     }

@@ -192,6 +192,8 @@ fn ribbon_and_actions_fit_and_selection_changes_the_illustration() {
         "Звено",
         "Опора",
         "Ползун",
+        "Кулиса",
+        "Угол",
         "Ведущее звено",
         "Точка",
         "Сила",
@@ -207,6 +209,8 @@ fn ribbon_and_actions_fit_and_selection_changes_the_illustration() {
             "sketch-link",
             "sketch-ground",
             "sketch-aim",
+            "sketch-slot",
+            "sketch-angle",
             "sketch-drive",
             "sketch-point",
             "sketch-force",
@@ -812,6 +816,182 @@ fn rail_clicks_reorient_the_slider_and_select_it_as_an_input() {
     let (_, fields) = app.sketch.as_ref().unwrap().committed().unwrap();
     assert_eq!(fields[0].name, "3");
     assert!(!fields[0].motion.rotational);
+}
+
+#[test]
+fn draw_a_slot_without_opening_the_pairs_table() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    paint(&ctx, &mut app, vec![]);
+    let first = paint(&ctx, &mut app, vec![]);
+    let start = click(&ctx, &mut app, text_center(&first, "Создать"));
+    let tool = click(&ctx, &mut app, text_center(&start, "Кулиса"));
+    text_center(&tool, "Поставьте опору O");
+    click(&ctx, &mut app, egui::pos2(175., 605.));
+    let arm = click(&ctx, &mut app, egui::pos2(322., 335.));
+    text_center(&arm, "От A до опоры");
+    let placed = click(&ctx, &mut app, egui::pos2(676., 445.));
+    text_center(&placed, "Кулиса B");
+    text_center(&placed, "На опоре C");
+    let ready = click(&ctx, &mut app, text_center(&placed, "Взять с эскиза"));
+    let e = app.sketch.as_ref().unwrap();
+    assert!(e.can_calculate(), "{}", e.status());
+    assert!(app.state.is_none() && app.structure.is_none());
+    let swap = click(&ctx, &mut app, text_center(&ready, "В шарнире A"));
+    let group = |app: &Workbench| {
+        let m = app
+            .sketch
+            .as_ref()
+            .unwrap()
+            .committed()
+            .unwrap()
+            .0
+            .mechanism;
+        let g = m.groups.iter().find(|g| g.input_type == b'3').unwrap();
+        m.links[g.link_a.0].name.display()
+    };
+    assert_eq!(group(&app), "2");
+    let restored = click(&ctx, &mut app, text_center(&swap, "Отменить"));
+    assert_eq!(group(&app), "3");
+    click(&ctx, &mut app, text_center(&restored, "Рассчитать"));
+    assert!(app.sketch.is_none());
+    if let Some(rx) = app.receiver.take() {
+        app.series = Some(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+    }
+    let frames = &app.series.as_ref().unwrap().frames;
+    assert!(!frames.is_empty() && frames.iter().all(Result::is_ok));
+}
+
+#[test]
+fn joining_the_two_arms_can_fix_an_unused_o_pair_in_one_undoable_action() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    app.reset();
+    app.sketch = Some(crate::sketch::Editor::slot_with_spare_support());
+    paint(&ctx, &mut app, vec![]);
+    let first = paint(&ctx, &mut app, vec![]);
+    let skip = text_center(&first, "Убрать незавершённое звено 1 в O");
+    let joined = click(&ctx, &mut app, text_center(&first, "Объединить"));
+    text_center(&joined, "На опоре D");
+    assert!(app.sketch.as_ref().unwrap().can_calculate());
+    let restored = click(&ctx, &mut app, text_center(&joined, "Отменить"));
+    text_center(&restored, "Убрать O 0–1");
+    assert_eq!(sketch_pins(&restored).count(), 4);
+    app.sketch = Some(crate::sketch::Editor::slot_with_spare_support());
+    paint(&ctx, &mut app, vec![]);
+    let keep = click(&ctx, &mut app, skip);
+    let joined = click(&ctx, &mut app, text_center(&keep, "Объединить"));
+    assert!(!app.sketch.as_ref().unwrap().can_calculate());
+    let fixed = click(&ctx, &mut app, text_center(&joined, "Убрать O 0–1"));
+    text_center(&fixed, "На опоре D");
+    assert!(app.sketch.as_ref().unwrap().can_calculate());
+    let back = click(&ctx, &mut app, text_center(&fixed, "Отменить"));
+    text_center(&back, "Убрать O 0–1");
+    text_center(&back, "90°");
+}
+
+#[test]
+fn replace_bc_with_a_slot_then_undo_the_conversion() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    app.reset();
+    app.sketch = Some(crate::sketch::Editor::open_example("angle-rigid.diada"));
+    paint(&ctx, &mut app, vec![]);
+    let first = paint(&ctx, &mut app, vec![]);
+    let tool = click(&ctx, &mut app, text_center(&first, "Кулиса"));
+    let pins: Vec<_> = sketch_pins(&tool).collect();
+    assert_eq!(pins.len(), 3);
+    let converted = click(&ctx, &mut app, pins[1].lerp(pins[2], 0.5));
+    text_center(&converted, "90°");
+    text_center(&converted, "Кулиса D");
+    text_center(&converted, "На опоре C");
+    let e = app.sketch.as_ref().unwrap();
+    assert!(e.can_calculate(), "{}", e.status());
+    let sample = crate::sketch::Editor::open_example("angle-slot.diada");
+    assert_eq!(
+        e.committed().unwrap().0.journal.to_bytes(),
+        sample.committed().unwrap().0.journal.to_bytes()
+    );
+    let restored = click(&ctx, &mut app, text_center(&converted, "Отменить"));
+    text_center(&restored, "301,668 мм");
+    assert!(app.sketch.as_ref().unwrap().status().contains("W = 0"));
+    let restored = click(&ctx, &mut app, text_center(&restored, "Повторить"));
+    let driver = click(&ctx, &mut app, text_center(&restored, "Ведущее звено"));
+    text_center(&driver, "Угол OA");
+    let analysis = click(&ctx, &mut app, text_center(&driver, "Применить"));
+    text_center(&analysis, "Отсчёт по OB. Угол OA = 80°");
+    let opened = click(
+        &ctx,
+        &mut app,
+        text_center(&analysis, "Редактировать механизм"),
+    );
+    text_center(&opened, "Кулиса D");
+    text_center(&opened, "90°");
+}
+
+#[test]
+fn pick_two_rods_join_them_and_undo_the_join() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    app.reset();
+    app.sketch = Some(crate::sketch::Editor::angle_four_bar());
+    paint(&ctx, &mut app, vec![]);
+    let frame = paint(&ctx, &mut app, vec![]);
+    text_center(&frame, "1066,079 мм");
+    let tool = click(&ctx, &mut app, text_center(&frame, "Угол"));
+    let pins: Vec<_> = sketch_pins(&tool).collect();
+    assert_eq!(pins.len(), 4);
+    click(&ctx, &mut app, pins[0].lerp(pins[1], 0.5));
+    let ready = click(&ctx, &mut app, pins[1].lerp(pins[2], 0.5));
+    text_center(&ready, "Сейчас 170°");
+    assert!(!app.sketch.as_ref().unwrap().valid());
+    let joined = click(&ctx, &mut app, text_center(&ready, "Объединить"));
+    assert_eq!(sketch_pins(&joined).count(), 3);
+    text_center(&joined, "A · изгиб");
+    text_center(&joined, "90°");
+    text_center(&joined, "301,668 мм");
+    let e = app.sketch.as_ref().unwrap();
+    assert!(!e.can_calculate() && e.status().contains("W = 0"));
+    let flipped = click(&ctx, &mut app, text_center(&joined, "Влево"));
+    text_center(&flipped, "1263,818 мм");
+    let restored = click(&ctx, &mut app, text_center(&flipped, "Отменить"));
+    text_center(&restored, "301,668 мм");
+    let separate = click(&ctx, &mut app, text_center(&restored, "Отменить"));
+    text_center(&separate, "1066,079 мм");
+    assert_eq!(sketch_pins(&separate).count(), 4);
+    assert!(app.sketch.as_ref().unwrap().can_calculate());
+}
+
+#[test]
+fn an_initial_angle_keeps_the_hinge_and_escape_does_not_change_the_draft() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    app.sketch = Some(crate::sketch::Editor::angle_four_bar());
+    paint(&ctx, &mut app, vec![]);
+    let mut frame = paint(&ctx, &mut app, vec![]);
+    for cancel in [true, false] {
+        let tool = click(&ctx, &mut app, text_center(&frame, "Угол"));
+        let first = click(&ctx, &mut app, text_center(&tool, "2    AB"));
+        let ready = click(&ctx, &mut app, text_center(&first, "1    OA"));
+        if cancel {
+            escape(&ctx, &mut app);
+            assert!(!app.sketch.as_ref().unwrap().can_undo());
+            frame = paint(&ctx, &mut app, vec![]);
+            continue;
+        }
+        let initial = click(&ctx, &mut app, text_center(&ready, "Начальный угол"));
+        let start = click(
+            &ctx,
+            &mut app,
+            text_center(&initial, "Задать начальный угол"),
+        );
+        text_center(&start, "90°");
+        text_center(&start, "301,668 мм");
+        assert_eq!(sketch_pins(&start).count(), 4);
+        let e = app.sketch.as_ref().unwrap();
+        assert!(e.can_calculate(), "{}", e.status());
+        assert_eq!(e.committed().unwrap().0.mechanism.links.len(), 4);
+    }
 }
 
 #[test]

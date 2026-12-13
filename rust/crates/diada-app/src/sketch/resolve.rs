@@ -1,5 +1,6 @@
 //! Infer data that follow from the givens alone. Sketch positions are reserved
 //! for picking an assembly, never used as measurements by this pass.
+use super::joint_angle::{Bend, JointAngle, deflection};
 use super::{compile::Review, model::*};
 use diada_core::{Mechanism, PairKind};
 use std::collections::BTreeMap;
@@ -110,6 +111,17 @@ fn relations(d: &Draft, m: Option<&Mechanism>) -> (Vec<Segment>, Vec<Guide>) {
             _ => {}
         }
     }
+    for bend in &d.bends {
+        for i in 0..2 {
+            rods.push(Segment {
+                a: bend.points[i].clone(),
+                b: bend.points[i + 1].clone(),
+                length: bend.length(i),
+                angle: bend.heading(i),
+                relative_to: None,
+            });
+        }
+    }
     (rods, guides)
 }
 struct Facts<'a> {
@@ -208,6 +220,94 @@ impl Facts<'_> {
                 self.delta(&a[i], &b[i], len * dir[i]);
             }
         }
+    }
+    fn relate_angles(&mut self, a: &Key, b: &Key, turn: f64) {
+        if let Some(angle) = self.get(a) {
+            self.put(b, (angle + turn).rem_euclid(360.));
+        } else if let Some(angle) = self.get(b) {
+            self.put(a, (angle - turn).rem_euclid(360.));
+        }
+    }
+    fn bend(&mut self, bend: &Bend, rods: &[Segment]) {
+        let Some(chord) = rods
+            .iter()
+            .find(|r| r.length == Key::Length(bend.link.clone()))
+        else {
+            return;
+        };
+        let [a, b, c] = &bend.points;
+        let reversed = chord.a == *c;
+        if !((chord.a == *a && chord.b == *c) || (reversed && chord.b == *a)) {
+            self.review.errors.push((
+                None,
+                format!("Проверьте концы {a} и {c} звена {}.", bend.link),
+            ));
+            return;
+        }
+        let Some(angle) = self.get(&bend.angle()) else {
+            return;
+        };
+        let turn = deflection(angle, bend.clockwise);
+        self.relate_angles(&bend.heading(0), &bend.heading(1), turn);
+        let (Some(left), Some(right)) = (self.get(&bend.length(0)), self.get(&bend.length(1)))
+        else {
+            return;
+        };
+        let (s, c) = turn.to_radians().sin_cos();
+        let dx = left + right * c;
+        let dy = right * s;
+        let length = dx.hypot(dy);
+        if length < 1e-8 {
+            self.review.errors.push((
+                Some(bend.angle()),
+                "Концы звена совпадают. Измените угол или длину плеча.".into(),
+            ));
+            return;
+        }
+        let offset = dy.atan2(dx).to_degrees();
+        self.put(&chord.length, length);
+        self.put(
+            &Key::Radius(bend.link.clone(), b.clone()),
+            if reversed { right } else { left },
+        );
+        self.put(
+            &Key::Angle(bend.link.clone(), b.clone()),
+            if reversed { turn - offset } else { -offset },
+        );
+        self.relate_angles(
+            &bend.heading(0),
+            &chord.angle,
+            offset + if reversed { 180. } else { 0. },
+        );
+    }
+    fn joint_angle(
+        &mut self,
+        pair: &JointAngle,
+        rods: &[Segment],
+    ) -> Option<(String, String, f64)> {
+        let [a, b, c] = pair.points(self.draft)?;
+        let rod = |l: &str| {
+            rods.iter()
+                .find(|r| matches!(&r.length,Key::Length(x) if x==l))
+        };
+        let left = rod(&pair.links[0])?;
+        let right = rod(&pair.links[1])?;
+        let degrees = self.get(&Key::JointAngle(pair.clone()))?;
+        let turn = deflection(degrees, pair.clockwise);
+        let first = if left.a == a { 0. } else { 180. };
+        let second = if right.a == b { 0. } else { 180. };
+        self.relate_angles(&left.angle, &right.angle, turn + second - first);
+        let x = self.get(&left.length)?;
+        let y = self.get(&right.length)?;
+        let (s, cos) = turn.to_radians().sin_cos();
+        let diagonal = (x + y * cos).hypot(y * s);
+        if let (Some(o), Some(end)) = (self.position(&a), self.position(&c))
+            && distance(o, end) > 1e-8
+        {
+            let heading = bearing(o, end) - (y * s).atan2(x + y * cos).to_degrees() + first;
+            self.put(&left.angle, heading.rem_euclid(360.));
+        }
+        Some((a, c, diagonal))
     }
     fn projection(&mut self, a: &[Key; 2], b: &[Key; 2], v: XY, k: &Key) {
         let [x, y] = [self.diff(&a[0], &b[0]), self.diff(&a[1], &b[1])];
@@ -322,8 +422,29 @@ impl Review {
                 continue;
             }
             if let Some(n) = number(v) {
+                if matches!(k, Key::JointAngle(_) | Key::Bend(_)) && !(0. ..=180.).contains(&n) {
+                    self.errors
+                        .push((Some(k.clone()), "Введите угол от 0° до 180°.".into()));
+                    continue;
+                }
+                if matches!(k, Key::Arm(..)) && n <= 0. {
+                    self.errors.push((
+                        Some(k.clone()),
+                        "Длина плеча должна быть больше нуля.".into(),
+                    ));
+                    continue;
+                }
                 known.insert(k.clone(), n);
-            } else if matches!(k, Key::X(_) | Key::Y(_) | Key::Heading(_)) {
+            } else if matches!(
+                k,
+                Key::X(_)
+                    | Key::Y(_)
+                    | Key::Heading(_)
+                    | Key::JointAngle(_)
+                    | Key::Bend(_)
+                    | Key::Arm(..)
+                    | Key::ArmHeading(..)
+            ) {
                 self.errors.push((
                     Some(k.clone()),
                     format!("{} — введите число или очистите поле.", k.label(d)),
@@ -336,6 +457,23 @@ impl Review {
                     .push((r.angle.clone(), format!("{}{}", r.a, r.b)));
             }
         }
+        let pairs = d
+            .values
+            .keys()
+            .filter_map(|k| match k {
+                Key::JointAngle(pair) => Some(pair),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for pair in &pairs {
+            if pair.points(d).is_none() {
+                self.errors.push((
+                    Some(Key::JointAngle((*pair).clone())),
+                    "Выбранные звенья больше не соединены. Уберите угол или восстановите шарнир."
+                        .into(),
+                ));
+            }
+        }
         let mut f = Facts {
             known,
             review: self,
@@ -343,6 +481,13 @@ impl Review {
         };
         loop {
             let count = f.known.len();
+            for bend in &d.bends {
+                f.bend(bend, &rods);
+            }
+            let diagonals = pairs
+                .iter()
+                .filter_map(|pair| f.joint_angle(pair, &rods))
+                .collect::<Vec<_>>();
             for s in &guides {
                 f.guide(s)
             }
@@ -359,7 +504,7 @@ impl Review {
                 {
                     continue;
                 }
-                if let Some(choice) = f.locate(&p.name, &rods, &guides) {
+                if let Some(choice) = f.locate(&p.name, &rods, &guides, &diagonals) {
                     if d.values.contains_key(&choice.key()) {
                         f.review.choices.push(choice);
                     } else {
@@ -431,7 +576,18 @@ impl Review {
                 }
             }
         }
+        for bend in &d.bends {
+            if missing(&bend.angle())
+                && let [Some(a), Some(b), Some(c)] = bend.points.each_ref().map(|name| d.xy(name))
+            {
+                let angle = (bearing(b, c) - bearing(b, a) + 180.).rem_euclid(360.) - 180.;
+                add.push((bend.angle(), decimal(angle.abs())));
+            }
+        }
         for seg in &rods {
+            if matches!(&seg.length, Key::Length(link) if d.bend(link).is_some()) {
+                continue;
+            }
             let (Some(a), Some(b)) = (d.xy(&seg.a), d.xy(&seg.b)) else {
                 continue;
             };
@@ -441,7 +597,7 @@ impl Review {
             if !missing(&seg.angle) {
                 continue;
             }
-            if matches!(seg.angle, Key::Start(..)) {
+            if matches!(seg.angle, Key::Start(..) | Key::ArmHeading(_, 0)) {
                 add.push((seg.angle.clone(), decimal(bearing(a, b))))
             }
             if let Some(reference) = &seg.relative_to
@@ -555,7 +711,13 @@ impl Facts<'_> {
         let [x, y] = xy_keys(s);
         Some([self.get(&x)?, self.get(&y)?])
     }
-    fn locate(&mut self, name: &str, rods: &[Segment], guides: &[Guide]) -> Option<Choice> {
+    fn locate(
+        &mut self,
+        name: &str,
+        rods: &[Segment],
+        guides: &[Guide],
+        diagonals: &[(String, String, f64)],
+    ) -> Option<Choice> {
         use Locus::*;
         let [x, y] = xy_keys(name);
         let mut loci = Vec::new();
@@ -570,6 +732,21 @@ impl Facts<'_> {
                 normal: [0., 1.],
                 rhs,
             });
+        }
+        for (a, b, radius) in diagonals {
+            let other = if a == name {
+                b
+            } else if b == name {
+                a
+            } else {
+                continue;
+            };
+            if let Some(center) = self.position(other) {
+                loci.push(Circle {
+                    center,
+                    radius: *radius,
+                });
+            }
         }
         for rod in rods {
             let from = if rod.a == name {

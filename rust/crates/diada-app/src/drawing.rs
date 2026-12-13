@@ -61,6 +61,25 @@ pub struct Scene {
     /// PlaK masks body lines; PlaL and the motion MotH keep only a contour.
     pub mask_sliders: bool,
     pub outlined_sliders: Vec<ObjectKey>,
+    pub(crate) sleeves: Vec<Sleeve>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Sleeve {
+    center: Pos2,
+    axis: Vec2,
+    block: ObjectKey,
+    rod: ObjectKey,
+}
+
+impl Sleeve {
+    fn normal(&self) -> Vec2 {
+        -self.axis.rot90() * self.axis.x.signum()
+    }
+
+    fn extension(&self, at: Pos2) -> [Pos2; 2] {
+        [at + self.axis * 4.5, at + self.axis * 29.]
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -405,6 +424,15 @@ impl Scene {
                     continue;
                 };
                 let key = ObjectKey::Link(link.0);
+                if group.input_type == b'3' && Some(link) == group.link_b && at != output {
+                    let delta = output - at;
+                    self.sleeves.push(Sleeve {
+                        center: output,
+                        axis: Vec2::new(delta.x, -delta.y).normalized(),
+                        block: ObjectKey::Link(group.link_a.0),
+                        rod: key,
+                    });
+                }
                 self.paths.retain(|path| path.key != key);
                 self.paths.push(MemberPath {
                     key,
@@ -887,6 +915,10 @@ impl Scene {
                 obstacle_line(&mut obstacles, *a, *b, 2.5);
             }
         }
+        for sleeve in &self.sleeves {
+            let [a, b] = sleeve.extension(transform(sleeve.center));
+            obstacle_line(&mut obstacles, a, b, 3.5);
+        }
         for node in &self.nodes {
             if !finite(node.position) {
                 continue;
@@ -895,7 +927,18 @@ impl Scene {
             match node.kind {
                 NodeKind::Hinge { grounded } => {
                     obstacles.push(Obstacle::Box(Rect::from_center_size(at, Vec2::splat(12.0))));
-                    if grounded {
+                    if grounded
+                        && let Some(sleeve) =
+                            self.sleeves.iter().find(|s| s.center == node.position)
+                    {
+                        let foot = at + sleeve.normal() * 16.;
+                        obstacle_line(
+                            &mut obstacles,
+                            foot - sleeve.axis * 10.,
+                            foot + sleeve.axis * 10.,
+                            6.,
+                        );
+                    } else if grounded {
                         obstacles.push(Obstacle::Box(Rect::from_min_max(
                             at + Vec2::new(-11.0, 3.0),
                             at + Vec2::new(11.0, 17.0),
@@ -1203,6 +1246,15 @@ impl Scene {
                 }
             }
         }
+        for sleeve in &self.sleeves {
+            let segment = sleeve.extension(transform(sleeve.center));
+            let st = if selected(sleeve.rod) {
+                Stroke::new(2.8, accent)
+            } else {
+                stroke
+            };
+            painter.line_segment(segment, st);
+        }
         let mut clicked = None;
         for member in &self.members {
             let edges: Vec<_> = if self.paths.is_empty() {
@@ -1256,6 +1308,25 @@ impl Scene {
                     clicked = Some(member.key);
                 }
             }
+            if !label && let Some(sleeve) = self.sleeves.iter().find(|s| s.block == member.key) {
+                let at = transform(sleeve.center);
+                let anchor = at - sleeve.normal() * 10.;
+                labels.paint(
+                    &painter,
+                    &member.name,
+                    anchor - sleeve.normal() * 14.,
+                    egui::Align2::CENTER_CENTER,
+                    FontId::monospace(13.),
+                    if selected(member.key) {
+                        accent
+                    } else {
+                        foreground
+                    },
+                    background,
+                    Some(anchor),
+                    if selected(member.key) { 250 } else { 60 },
+                );
+            }
             // A structure row already identifies both members before either
             // member has a second joint. Show their selected names without
             // fabricating an edge in the schematic preview.
@@ -1308,7 +1379,8 @@ impl Scene {
             match node.kind {
                 NodeKind::Hinge { grounded } => {
                     if grounded {
-                        ground(&painter, at, 1.5, stroke);
+                        let sleeve = self.sleeves.iter().find(|s| s.center == node.position);
+                        ground(&painter, at, 1.5, stroke, sleeve);
                     }
                     painter.circle(at, 4.5, background, stroke);
                 }
@@ -1966,8 +2038,16 @@ fn slider_corners(at: Pos2, angle: f32, scale: f32) -> [Pos2; 4] {
     let n = Vec2::new(angle.sin(), angle.cos()) * 6.6 * scale;
     [at - t - n, at + t - n, at + t + n, at - t + n]
 }
-fn ground(painter: &egui::Painter, at: Pos2, scale: f32, stroke: Stroke) {
-    let p = |x, y| at + Vec2::new(x, y) * scale;
+fn ground(painter: &egui::Painter, at: Pos2, scale: f32, stroke: Stroke, sleeve: Option<&Sleeve>) {
+    let p = |x: f32, y: f32| {
+        let offset = if let Some(sleeve) = sleeve {
+            let n = sleeve.normal();
+            n.rot90() * x + n * (y + (y - 1.).clamp(0., 4.))
+        } else {
+            Vec2::new(x, y)
+        };
+        at + offset * scale
+    };
     painter.add(Shape::line(
         vec![p(1.0, 2.0), p(4.0, 5.0), p(-4.0, 5.0), p(-1.0, 2.0)],
         stroke,

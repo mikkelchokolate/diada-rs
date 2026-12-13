@@ -40,10 +40,18 @@ struct Edit {
     old: String,
 }
 
+fn matching_sheet<'a>(
+    saved: &'a Option<(Journal, crate::sketch::Sheet)>,
+    document: &Option<EditableDialogue>,
+) -> Option<&'a crate::sketch::Sheet> {
+    let (journal, sheet) = saved.as_ref()?;
+    (journal == document.as_ref()?.current_journal()).then_some(sheet)
+}
+
 pub struct Workbench {
     sketch: Option<crate::sketch::Editor>,
     sketch_was_dirty: bool,
-    saved_sheet: Option<(Vec<u8>, crate::sketch::Sheet)>,
+    saved_sheet: Option<(Journal, crate::sketch::Sheet)>,
     document: Option<EditableDialogue>,
     draft: Option<DialogueController>,
     structure: Option<crate::structure_form::StructureForm>,
@@ -131,6 +139,14 @@ impl Workbench {
             if capture.view == "structure" {
                 app.section = "Структура";
             }
+        }
+        if app
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.view.starts_with("motion"))
+            && app.sketch.as_ref().is_some_and(|e| e.can_calculate())
+        {
+            app.finish_sketch(crate::sketch::Intent::Apply);
         }
         if let Some(view) = app
             .capture
@@ -629,10 +645,10 @@ impl Workbench {
                 .as_ref()
                 .map(|doc| (doc.loaded(), self.fields.as_slice())),
         ));
-        if let (Some((bytes, sheet)), Some(doc), Some(editor)) =
-            (&self.saved_sheet, &self.document, &mut self.sketch)
-            && *bytes == doc.current_journal().to_bytes()
-        {
+        if let (Some(sheet), Some(editor)) = (
+            matching_sheet(&self.saved_sheet, &self.document),
+            &mut self.sketch,
+        ) {
             editor.restore_inputs(sheet, &self.fields);
         }
         if let Some(editor) = &mut self.sketch {
@@ -664,12 +680,12 @@ impl Workbench {
             if let Some(doc) = &self.document
                 && doc.loaded().mechanism == loaded.mechanism
             {
-                self.saved_sheet = Some((doc.current_journal().to_bytes(), sheet));
+                self.saved_sheet = Some((doc.current_journal().clone(), sheet));
                 self.dirty = self.sketch_was_dirty;
                 self.begin_series();
                 self.notice = "Параметры расчёта обновлены.".into();
             } else {
-                self.saved_sheet = Some((loaded.journal.to_bytes(), sheet));
+                self.saved_sheet = Some((loaded.journal.clone(), sheet));
                 self.accept(DialogueState::Complete(loaded));
                 self.dirty = true;
                 self.view = Default::default();
@@ -1732,6 +1748,11 @@ impl Workbench {
                 for input in &mut self.fields {
                     ui.separator();
                     ui.strong(format!("Ведущее звено {}", input.name));
+                    if let Some(sheet)=matching_sheet(&self.saved_sheet,&self.document)
+                        && let Some(description)=sheet.driver_angles(input)
+                    {
+                        ui.label(description);
+                    }
                     ui.push_id(input.link.0, |ui| {
                         let unit = if input.motion.rotational { "°" } else { "м" };
                         crate::sketch::motion_fields(ui, &mut input.motion, unit, |ui, width| {
@@ -2504,6 +2525,9 @@ impl Workbench {
                 );
             }
         }
+        if !schematic && let Some(sheet) = matching_sheet(&self.saved_sheet, &self.document) {
+            sheet.draw_bends(&mut scene);
+        }
         if self.trace_visible() {
             scene.trace_dots = self.motion_trace.dots();
         }
@@ -3013,7 +3037,9 @@ impl eframe::App for Workbench {
         if self.help {
             egui::Window::new("Работа с ДиАДА").open(&mut self.help).default_width(520.0).vscroll(true).show(&ctx,|ui|{
                 ui.heading("Ввод механизма");
-                ui.label("Выберите «Звено». Поставьте опору O и щёлкните в местах шарниров. Завершите цепь опорой или ползуном. Для ответвления нажмите Esc, выберите «Звено» и щёлкните на шарнире или стержне.");
+                ui.label("Выберите «Звено». Поставьте опору O и щёлкните в местах шарниров. Завершите цепь опорой, ползуном или кулисой. Для ответвления нажмите Esc, выберите «Звено» и щёлкните на шарнире или стержне.");
+                ui.label("«Кулиса» на пустом поле ждёт три щелчка. Поставьте опору O, конец кривошипа A и опору C. На готовой схеме щёлкните по ползуну или звену у опоры. Переставить камень можно на вкладке «Данные».");
+                ui.label("Нажмите «Угол» и выберите два звена с общим шарниром. «Жёсткое звено» сохраняет угол при движении. «Начальный угол» задаёт только первое положение.");
                 ui.label("Выберите «Ползун» и укажите шарнир или место на поле. Задайте направление мышью или введите угол и нажмите Enter. Угол отсчитывается от +X против часовой стрелки. Для оси вниз задайте −90°.");
                 ui.label("Дважды щёлкните по направляющей, чтобы повернуть её вокруг шарнира. Чтобы сохранить точку C₁ на оси, меняйте угол в таблице. «Развернуть» меняет направление стрелки на противоположное.");
                 ui.label("Нажмите «Ввести координаты» и вставьте столбцы X и Y в ячейку X. Задайте размеры в миллиметрах, углы в градусах. Пустое поле или ? оставляет величину неизвестной. Вычисленные числа выделены бирюзовым. Если есть два положения, выберите точку на чертеже.");
