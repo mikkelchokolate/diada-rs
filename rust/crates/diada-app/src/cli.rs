@@ -113,9 +113,9 @@ pub fn run() -> Option<Result<(), String>> {
                         .find(|f| loaded.mechanism.links[f.link.0].name.0 == name.0)
                         .ok_or("Unknown input link")?;
                     input.start = args[index + 2].clone();
-                    input.rate = args[index + 3].clone();
-                    input.acceleration = args[index + 4].clone();
-                    input.step = args[index + 5].clone();
+                    input.motion.rate = args[index + 3].clone();
+                    input.motion.acceleration = args[index + 4].clone();
+                    input.motion.step = args[index + 5].clone();
                     index += 6;
                 }
                 option => return Err(format!("Неизвестный параметр {option}")),

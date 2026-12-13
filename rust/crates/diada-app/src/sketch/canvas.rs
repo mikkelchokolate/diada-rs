@@ -277,6 +277,9 @@ impl Editor {
         }
         self.escape();
         self.tool = tool;
+        if tool == Tool::Drive {
+            self.page = Page::Geometry;
+        }
         self.direction.focus = tool == Tool::Slider;
     }
     pub(super) fn axis_angle(&self, pin: usize) -> Option<f64> {
@@ -362,9 +365,66 @@ impl Editor {
             self.apply_axis(degrees);
         }
     }
+    pub(super) fn select_driver(&mut self, link: String) {
+        if self.draft.drivers.len() != 1 || self.review.driver_pair(&self.draft, &link).is_none() {
+            return;
+        }
+        if self.draft.drivers[0] != link {
+            self.review.change_driver(&mut self.draft, &link);
+            self.draft.drivers[0] = link.clone();
+            self.draft.groups.clear();
+            self.draft
+                .values
+                .retain(|k, _| !matches!(k, Key::Branch(..)));
+        }
+        self.selected = Some(Selected::Link(link));
+        self.page = Page::Geometry;
+    }
+    fn driver_bar(&mut self, ui: &mut egui::Ui) {
+        if self.draft.drivers.len() != 1 {
+            ui.label("Состав ведущих звеньев меняется на вкладке «Связи».");
+            return;
+        }
+        let choices: Vec<_> = self
+            .draft
+            .links()
+            .into_iter()
+            .filter_map(|link| {
+                let (base, end) = self.review.driver_pair(&self.draft, &link)?;
+                let title = match (base.kind, end.kind) {
+                    (PairKind::Revolute, PairKind::Revolute) => {
+                        format!("Угол {}{}", base.name, end.name)
+                    }
+                    (PairKind::Revolute, _) => format!("Угол звена {link}"),
+                    (_, PairKind::Revolute) => format!("Ход ползуна {}", end.name),
+                    _ => format!("Ход звена {link}"),
+                };
+                Some((link, title))
+            })
+            .collect();
+        if choices.is_empty() {
+            ui.label("Сначала проведите звено от опоры или ползуна.");
+            return;
+        }
+        for (link, title) in choices {
+            let active = self.draft.drivers[0] == link;
+            let text = RichText::new(title).color(if active { Color32::WHITE } else { INK });
+            if ui
+                .selectable_label(active, text)
+                .on_hover_text(format!("Ведущее звено {link}"))
+                .clicked()
+            {
+                self.select_driver(link);
+            }
+        }
+    }
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing = vec2(5., 6.);
         ui.spacing_mut().interact_size.y = 24.;
+        if self.tool == Tool::Drive {
+            ui.horizontal_wrapped(|ui| self.driver_bar(ui));
+            return;
+        }
         ui.horizontal(|ui| {
             if self.tool == Tool::Slider {
                 self.direction_bar(ui);
@@ -410,7 +470,10 @@ impl Editor {
                 "Укажите направление оси или введите угол от +X. Enter — задать, Esc — отменить."
             }
             Tool::Slider => "Укажите шарнир или место на поле. Угол можно ввести заранее.",
-            Tool::Drive => "Выберите связанное со стойкой звено, чтобы сделать его ведущим.",
+            Tool::Drive if self.draft.drivers.len() > 1 => {
+                "Справа задайте движение каждого ведущего звена."
+            }
+            Tool::Drive => "Выберите звено на схеме или над ней. Бирюзовым показано ведущее звено.",
             Tool::Point => "Щёлкните на звене, чтобы поставить исследуемую точку.",
             Tool::Force => "Щёлкните на звене, затем задайте величину и направление силы справа.",
         }
@@ -543,7 +606,16 @@ impl Editor {
             } else {
                 scene.near(pos)
             };
-            let cursor = if hit.is_some() {
+            let cursor = if self.tool == Tool::Drive
+                && body
+                    .as_ref()
+                    .is_some_and(|(link, _)| self.review.driver_pair(&self.draft, link).is_none())
+            {
+                response
+                    .clone()
+                    .on_hover_text("Ведущее звено должно быть связано со стойкой.");
+                egui::CursorIcon::NotAllowed
+            } else if hit.is_some() {
                 egui::CursorIcon::Text
             } else if hot.is_some() || body.is_some() {
                 egui::CursorIcon::PointingHand
@@ -667,52 +739,34 @@ impl Editor {
                     .map(Selected::Joint)
                     .or_else(|| body.map(|(l, _)| Selected::Link(l)))
             }
-            Tool::Drive | Tool::Point | Tool::Force => {
-                let Some((l, hit)) = body else { return };
-                self.selected = Some(Selected::Link(l.clone()));
-                if self.tool == Tool::Drive {
-                    if self.draft.drivers.len() != 1
-                        || !self
-                            .draft
-                            .pairs
-                            .iter()
-                            .any(|p| p.has(&l) && p.has(&self.draft.ground))
-                    {
-                        self.page = Page::Pairs;
-                        return;
-                    }
-                    if self.draft.drivers[0] != l {
-                        self.review.change_driver(&mut self.draft, &l);
-                        self.draft.drivers[0] = l;
-                        self.draft.groups.clear();
-                        self.draft
-                            .values
-                            .retain(|k, _| !matches!(k, Key::Branch(..)));
-                    }
-                    self.page = Page::Geometry;
-                } else {
-                    let force = self.tool == Tool::Force;
-                    let kind = if force {
-                        PairKind::ForcePoint
-                    } else {
-                        PairKind::Point
-                    };
-                    let name = self.draft.extra_name(kind, &l);
-                    self.measure_extra(&l, &name, self.camera.world(rect, hit));
-                    self.draft.forces |= force;
-                    self.draft.extras.push(Extra {
-                        name: name.clone(),
-                        owner: l.clone(),
-                        kind,
-                    });
-                    self.page = Page::Loads;
-                    self.selected = Some(Selected::Parameter(if force {
-                        Key::Force(name)
-                    } else {
-                        Key::Radius(l, name)
-                    }));
-                    self.focus = true;
+            Tool::Drive => {
+                if let Some((link, _)) = body {
+                    self.select_driver(link);
                 }
+            }
+            Tool::Point | Tool::Force => {
+                let Some((l, hit)) = body else { return };
+                let force = self.tool == Tool::Force;
+                let kind = if force {
+                    PairKind::ForcePoint
+                } else {
+                    PairKind::Point
+                };
+                let name = self.draft.extra_name(kind, &l);
+                self.measure_extra(&l, &name, self.camera.world(rect, hit));
+                self.draft.forces |= force;
+                self.draft.extras.push(Extra {
+                    name: name.clone(),
+                    owner: l.clone(),
+                    kind,
+                });
+                self.page = Page::Loads;
+                self.selected = Some(Selected::Parameter(if force {
+                    Key::Force(name)
+                } else {
+                    Key::Radius(l, name)
+                }));
+                self.focus = true;
             }
             Tool::Slider if body.is_none() => self.start_slider(SliderPin::New(xy)),
             Tool::Slider => {}

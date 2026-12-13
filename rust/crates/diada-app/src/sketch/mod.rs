@@ -18,6 +18,7 @@ use compile::Review;
 use diada_io::LoadedDialogue;
 use eframe::egui::{self, Color32, RichText};
 use model::*;
+pub(crate) use panel::motion_fields;
 
 const INK: Color32 = Color32::from_rgb(35, 52, 66);
 const TEAL: Color32 = Color32::from_rgb(0, 112, 121);
@@ -200,20 +201,36 @@ impl Editor {
     pub fn restore_inputs(&mut self, sheet: &Sheet, fields: &[InputFields]) {
         self.restore(sheet);
         for field in fields {
-            if let Some(saved) = self
-                .review
-                .inputs
-                .iter()
-                .find(|f| f.name == field.name && f.rotational == field.rotational)
-                && saved.start != field.start
+            if let Some(saved) =
+                self.review.inputs.iter().find(|f| {
+                    f.name == field.name && f.motion.rotational == field.motion.rotational
+                })
             {
-                self.draft.set_start(field);
+                if saved.start != field.start {
+                    self.draft.set_input(field);
+                } else if saved.motion != field.motion {
+                    self.draft.set_motion(field);
+                }
             }
         }
         if self.draft != self.initial {
             self.refresh();
             self.initial = self.draft.clone();
         }
+    }
+    fn driver_motion(&self, link: &str) -> Option<crate::analysis::Motion> {
+        let (base, _) = self.review.driver_pair(&self.draft, link)?;
+        Some(
+            self.draft
+                .motion_for(link, base.kind == diada_core::PairKind::Revolute),
+        )
+    }
+    pub fn positions(&self) -> usize {
+        self.draft.positions
+    }
+    pub fn restore_positions(&mut self, positions: usize) {
+        self.draft.positions = positions;
+        self.initial.positions = positions;
     }
     pub fn select(&mut self, path: &diada_io::FieldPath, m: &diada_core::Mechanism) {
         if let Some(k) = Key::from_path(path, m) {
@@ -257,6 +274,20 @@ impl Editor {
                 self.selected = Some(Selected::Joint(2));
             }
             "sketch-four" => self.preview_example(false),
+            "sketch-drive-cw" | "sketch-drive-slide" => {
+                self.preview_example(true);
+                self.choose(Tool::Drive);
+                if view == "sketch-drive-slide" {
+                    self.select_driver("3".into());
+                } else {
+                    let mut motion = self.draft.motion_for("1", true);
+                    motion.rate = "10".into();
+                    motion.set_reversed(true);
+                    self.draft.motion.insert("1".into(), motion);
+                    self.draft.positions = 3;
+                }
+                self.refresh();
+            }
             "sketch-choice" => {
                 self.preview_example(true);
                 self.draft.clear_dimensions();

@@ -11,7 +11,7 @@ struct Icon<'a> {
 }
 
 impl Icon<'_> {
-    fn draw(&self, tool: Tool, angle: f64) {
+    fn draw(&self, tool: Tool, angle: f64, driver: &crate::analysis::Motion) {
         let k = self.scale;
         let pt = |x, y| self.center + vec2(x, y) * k;
         let ink = if self.active { Color32::WHITE } else { INK };
@@ -73,12 +73,38 @@ impl Icon<'_> {
                 slider.pin(center, 8.2, self.paper);
                 symbols::arrow(p, center + u * 17. * k, center + u * 34. * k, motion);
             }
+            Tool::Drive if !driver.rotational => {
+                let center = pt(0., 4.);
+                let slider = Symbols {
+                    scale: 0.46 * k,
+                    stroke: Stroke::new(1.9 * k, ink),
+                    p,
+                };
+                slider.carriage(center, Vec2::X, true);
+                slider.pin(center, 8.2, self.paper);
+                let dx = if driver.reversed() == Some(true) {
+                    -19.
+                } else {
+                    19.
+                };
+                symbols::arrow(p, pt(-dx, -12.), pt(dx, -12.), motion);
+            }
             Tool::Drive => {
-                let o = pt(-3., 6.);
-                link(o, pt(16., -11.));
-                let arc = |i: i32| o + symbols::axis(66. + i as f64 * 6.) * 20. * k;
-                p.line((0..=16).map(arc).collect(), motion);
-                symbols::arrow(p, arc(14), arc(24), motion);
+                let sign = if driver.reversed() == Some(true) {
+                    -1.
+                } else {
+                    1.
+                };
+                let o = pt(-2. * sign, 3.);
+                Symbols {
+                    scale: 0.54 * k,
+                    stroke: Stroke::new(1.7 * k, ink),
+                    p,
+                }
+                .support(o, Vec2::Y);
+                link(o, pt(18. * sign, -13.));
+                let sign = f64::from(sign);
+                symbols::turn_arrow(p, o, 20. * k, 90. - 20. * sign, 135. * sign, motion);
             }
             Tool::Point => {
                 let (a, b) = (pt(-20., 12.), pt(20., -9.));
@@ -125,14 +151,33 @@ impl Editor {
                 "Ползун",
                 "Поставить ползун на поле или на конце звена. Двойной щелчок по каретке меняет направление оси.",
             ),
-            (Tool::Drive, "Привод", "Выбрать ведущее звено"),
+            (
+                Tool::Drive,
+                "Ведущее звено",
+                "Выберите, что задавать при расчёте — угол звена или ход ползуна.",
+            ),
             (Tool::Point, "Точка", "Поставить исследуемую точку на звене"),
             (Tool::Force, "Сила", "Поставить точку приложения силы"),
         ];
         let gap = ui.spacing().item_spacing.x;
-        let w = ((ui.available_width() - 174.) / tools.len() as f32 - gap).clamp(61., 104.);
-        let h = if w < 81. { 72. } else { 82. };
+        let compact = ui.available_width() < 800.;
+        let drive_width = if compact { 108. } else { 126. };
+        let count = tools.len() as f32;
+        let width = ((ui.available_width() - 174. - drive_width - gap * count) / (count - 1.))
+            .clamp(54., 104.);
+        let h = if compact { 72. } else { 82. };
+        let driver = self
+            .draft
+            .drivers
+            .first()
+            .and_then(|l| self.driver_motion(l))
+            .unwrap_or_else(|| crate::analysis::Motion::new(true));
         for (tool, text, tip) in tools {
+            let w = if tool == Tool::Drive {
+                drive_width
+            } else {
+                width
+            };
             let (r, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
             if response.clicked() {
                 let before = self.draft.clone();
@@ -177,16 +222,16 @@ impl Editor {
             Icon {
                 p: painter,
                 center: r.center_top() + vec2(0., h * 0.36),
-                scale: if w < 81. { 0.86 } else { 1. },
+                scale: if compact { 0.86 } else { 1. },
                 paper,
                 active,
             }
-            .draw(tool, angle);
+            .draw(tool, angle, &driver);
             painter.text(
                 r.center_bottom() - vec2(0., 8.),
                 Align2::CENTER_BOTTOM,
                 text,
-                FontId::proportional(if w < 81. { 13. } else { 15. }),
+                FontId::proportional(if compact { 13. } else { 15. }),
                 if active { Color32::WHITE } else { INK },
             );
             response

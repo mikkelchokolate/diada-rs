@@ -1,4 +1,5 @@
 use super::*;
+use crate::analysis::Motion;
 use diada_core::PairKind;
 
 fn heading(ui: &mut egui::Ui, text: &str, width: f32) {
@@ -27,6 +28,118 @@ fn name_edit(ui: &mut egui::Ui, text: &mut String, width: f32) -> egui::Response
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(4.);
     ui.label(RichText::new(title).strong().color(INK).size(16.));
+}
+
+fn series_preview(ui: &mut egui::Ui, motion: &Motion, start: Option<f64>, count: usize) {
+    let (Some(first), Some(step)) = (start, number(&motion.step)) else {
+        return;
+    };
+    if count < 2 {
+        return;
+    }
+    if step == 0. {
+        ui.colored_label(
+            MUTED,
+            if motion.rotational {
+                "При нулевом шаге угол не меняется."
+            } else {
+                "При нулевом шаге ход не меняется."
+            },
+        );
+        return;
+    }
+    let unit = if motion.rotational { "°" } else { " мм" };
+    ui.horizontal_wrapped(|ui| {
+        for i in 0..count.min(3) {
+            if i > 0 {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(17., 12.), egui::Sense::hover());
+                symbols::arrow(
+                    ui.painter(),
+                    r.left_center(),
+                    r.right_center(),
+                    egui::Stroke::new(1.4, TEAL),
+                );
+            }
+            let value = decimal(first + step * i as f64).replace('.', ",");
+            ui.colored_label(TEAL, format!("{value}{unit}"));
+        }
+        if count > 3 {
+            ui.colored_label(TEAL, "…");
+        }
+    });
+}
+
+pub(crate) fn motion_fields(
+    ui: &mut egui::Ui,
+    motion: &mut Motion,
+    position_unit: &str,
+    start: impl FnOnce(&mut egui::Ui, f32),
+) {
+    let rotation = motion.rotational;
+    let sign = motion.reversed();
+    let conflict = motion.opposite_signs();
+    ui.horizontal_wrapped(|ui| {
+        let labels = if rotation {
+            ["Против часовой", "По часовой"]
+        } else {
+            ["Вдоль оси", "Против оси"]
+        };
+        for (negative, label) in [false, true].into_iter().zip(labels) {
+            let selected = !conflict && sign == Some(negative);
+            let text = RichText::new(label).color(if selected { Color32::WHITE } else { INK });
+            let button = egui::Button::selectable(selected, text).min_size(egui::vec2(0., 26.));
+            if ui
+                .add_enabled(sign.is_some(), button)
+                .on_hover_text("Изменить знаки скорости и шага серии")
+                .clicked()
+            {
+                motion.set_reversed(negative);
+            }
+        }
+    });
+    let width = (ui.available_width() - 181.).clamp(67., 122.);
+    egui::Grid::new("motion_values")
+        .min_col_width(0.)
+        .spacing(egui::vec2(7., 6.))
+        .show(ui, |ui| {
+            ui.label(if rotation {
+                "Начальный угол"
+            } else {
+                "Начальный ход"
+            });
+            start(ui, width);
+            ui.label(position_unit);
+            ui.end_row();
+            for (label, value, unit) in [
+                (
+                    "Скорость",
+                    &mut motion.rate,
+                    if rotation { "рад/с" } else { "м/с" },
+                ),
+                (
+                    "Ускорение",
+                    &mut motion.acceleration,
+                    if rotation { "рад/с²" } else { "м/с²" },
+                ),
+                ("Шаг серии", &mut motion.step, position_unit),
+            ] {
+                let valid = crate::analysis::parse(value).is_ok();
+                ui.label(label);
+                ui.add_sized(
+                    [width, 24.],
+                    egui::TextEdit::singleline(value)
+                        .desired_width(width - 10.)
+                        .text_color(if valid { INK } else { RED }),
+                );
+                ui.label(unit);
+                ui.end_row();
+            }
+        });
+    if conflict {
+        ui.colored_label(WARN, "Шаг серии и скорость направлены в разные стороны.");
+    } else if sign.is_none() {
+        ui.label("Для выбора направления задайте скорость или шаг.");
+    }
 }
 
 impl Editor {
@@ -65,11 +178,12 @@ impl Editor {
         ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .id_salt(("sheet", self.page as u8))
+                .id_salt(("sheet", self.page as u8, self.tool == Tool::Drive))
                 .max_height(height)
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     match self.page {
+                        Page::Geometry if self.tool == Tool::Drive => self.driver_fields(ui),
                         Page::Geometry => self.geometry(ui),
                         Page::Pairs => self.pairs(ui),
                         Page::Loads => self.loads(ui),
@@ -166,6 +280,51 @@ impl Editor {
         self.selected = Some(Selected::Parameter(Key::X(name)));
         self.focus = true;
         self.tool = Tool::Link;
+    }
+    fn driver_fields(&mut self, ui: &mut egui::Ui) {
+        for link in self.draft.drivers.clone() {
+            let Some((base, end)) = self.review.driver_pair(&self.draft, &link) else {
+                ui.label("Выберите звено с опорой или ползун на направляющей стойки.");
+                continue;
+            };
+            let rotation = base.kind == PairKind::Revolute;
+            let description = match (base.kind, end.kind) {
+                (PairKind::Revolute, PairKind::Revolute) => {
+                    format!("Угол {}{} от положительной оси X", base.name, end.name)
+                }
+                (PairKind::Revolute, _) => format!("Поворот вокруг {}", base.name),
+                _ => format!("Ход от {} вдоль направляющей", base.name),
+            };
+            section(ui, &format!("Ведущее звено {link}"));
+            ui.label(description);
+            let key = Key::Start(link.clone(), rotation);
+            let start = self.review.value(&self.draft, &key).and_then(number);
+            let mut motion = self.draft.motion_for(&link, rotation);
+            let before = motion.clone();
+            ui.push_id(&link, |ui| {
+                motion_fields(ui, &mut motion, key.unit(), |ui, width| {
+                    self.cell(ui, key, width, None);
+                });
+            });
+            series_preview(ui, &motion, start, self.draft.positions);
+            if self.draft.forces && !rotation {
+                ui.colored_label(
+                    WARN,
+                    "Для ведущего ползуна доступны только кинематические результаты.",
+                );
+            }
+            if before != motion {
+                self.draft.motion.insert(link, motion);
+            }
+            ui.separator();
+        }
+        ui.horizontal(|ui| {
+            ui.label("Положений");
+            ui.add(egui::DragValue::new(&mut self.draft.positions).range(1..=65535));
+            if ui.button("К размерам").clicked() {
+                self.escape();
+            }
+        });
     }
     fn geometry(&mut self, ui: &mut egui::Ui) {
         if self.draft.pairs.is_empty() {
@@ -517,13 +676,17 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             ui.label("Стойка");
             name_edit(ui, &mut self.draft.ground, 32.);
-            ui.label("Вход");
+            ui.label(if self.draft.drivers.len() == 1 {
+                "Ведущее"
+            } else {
+                "Ведущие"
+            });
             for name in &mut self.draft.drivers {
                 name_edit(ui, name, 32.);
             }
             if ui
                 .small_button("+")
-                .on_hover_text("Добавить ведущую пару")
+                .on_hover_text("Добавить ведущее звено")
                 .clicked()
             {
                 self.draft.drivers.push(String::new());

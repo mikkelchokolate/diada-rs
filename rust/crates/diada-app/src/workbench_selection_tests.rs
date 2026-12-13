@@ -154,6 +154,35 @@ fn hinges(output: &egui::FullOutput) -> Vec<egui::Pos2> {
 }
 
 #[test]
+fn rotation_arrow_ends_on_the_tangent() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    app.open_sketch();
+    for view in ["sketch-slider", "sketch-drive", "sketch-drive-cw"] {
+        app.sketch.as_mut().unwrap().capture(view);
+        paint(&ctx, &mut app, vec![]);
+        let frame = paint(&ctx, &mut app, vec![]);
+        let center = text_center(&frame, "Ведущее звено") - egui::vec2(0., 36.);
+        let mut paths = frame.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Path(path) if path.points.iter().all(|p| p.distance(center) < 34.) => {
+                Some(path.points.as_slice())
+            }
+            _ => None,
+        });
+        let arc = paths.find(|path| path.len() > 12).unwrap();
+        let triangle = paths.find(|path| path.len() == 3).unwrap();
+        let base = triangle[1].lerp(triangle[2], 0.5);
+        let end = arc[arc.len() - 1];
+        assert!(base.distance(end) < 0.1, "disconnected arrowhead in {view}");
+        let tangent = (end - arc[arc.len() - 2]).normalized();
+        assert!(
+            tangent.dot((triangle[0] - base).normalized()) > 0.997,
+            "kinked arrow in {view}"
+        );
+    }
+}
+
+#[test]
 fn ribbon_and_actions_fit_and_selection_changes_the_illustration() {
     let ctx = egui::Context::default();
     let mut app = loaded(&ctx);
@@ -163,7 +192,7 @@ fn ribbon_and_actions_fit_and_selection_changes_the_illustration() {
         "Звено",
         "Опора",
         "Ползун",
-        "Привод",
+        "Ведущее звено",
         "Точка",
         "Сила",
     ];
@@ -447,6 +476,76 @@ fn slider_workbench(ctx: &egui::Context) -> (Workbench, egui::FullOutput) {
     (app, view)
 }
 
+#[test]
+fn driver_direction_changes_the_drawing_and_survives_apply_and_reopen() {
+    let ctx = egui::Context::default();
+    let (mut app, view) = slider_workbench(&ctx);
+    let tool = click(&ctx, &mut app, text_center(&view, "Ведущее звено"));
+    let turns_clockwise = |frame: &egui::FullOutput| {
+        let pivot = sketch_pins(frame)
+            .min_by(|a, b| a.x.total_cmp(&b.x))
+            .unwrap();
+        frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Path(path)
+                    if path.points.len() > 12
+                        && path.points.iter().all(|p| p.distance(pivot) < 50.) =>
+                {
+                    let a = path.points[0] - pivot;
+                    let b = *path.points.last()? - pivot;
+                    Some(a.x * b.y > a.y * b.x)
+                }
+                _ => None,
+            })
+            .expect("rotation on the crank")
+    };
+    let clockwise = click(&ctx, &mut app, text_center(&tool, "По часовой"));
+    let [a, b, c] = ["60°", "30°", "0°"].map(|s| text_center(&clockwise, s));
+    assert!(a.x < b.x && b.x < c.x && (a.y - c.y).abs() < 0.1);
+    assert!(!turns_clockwise(&tool));
+    assert!(turns_clockwise(&clockwise));
+    let (_, inputs) = app.sketch.as_ref().unwrap().committed().unwrap();
+    let driver = &inputs[0];
+    assert_eq!(driver.start, "60");
+    assert_eq!(driver.motion.rate, "-1");
+    assert_eq!(driver.motion.step, "-30");
+    let screen = click(&ctx, &mut app, text_center(&clockwise, "Применить"));
+    assert_eq!(app.fields, inputs);
+    let screen = click(&ctx, &mut app, text_center(&screen, "Против часовой"));
+    assert_eq!(app.fields[0].motion.rate, "1");
+    assert_eq!(app.fields[0].motion.step, "30");
+    click(
+        &ctx,
+        &mut app,
+        text_center(&screen, "Редактировать механизм"),
+    );
+    let editor = app.sketch.as_ref().unwrap();
+    assert!(!editor.modified());
+    assert_eq!(editor.committed().unwrap().1, app.fields);
+}
+
+#[test]
+fn driver_choice_distinguishes_the_crank_and_slider() {
+    let ctx = egui::Context::default();
+    let (mut app, view) = slider_workbench(&ctx);
+    let tool = click(&ctx, &mut app, text_center(&view, "Ведущее звено"));
+    let slider = click(&ctx, &mut app, text_center(&tool, "Ход ползуна B"));
+    text_center(&slider, "Начальный ход");
+    let reverse = click(&ctx, &mut app, text_center(&slider, "Против оси"));
+    let (_, inputs) = app.sketch.as_ref().unwrap().committed().unwrap();
+    assert_eq!(inputs[0].name, "3");
+    assert_eq!(inputs[0].motion.rate, "-1");
+    assert_eq!(inputs[0].motion.step, "0");
+    let crank = click(&ctx, &mut app, text_center(&reverse, "Угол OA"));
+    text_center(&crank, "Начальный угол");
+    let (_, inputs) = app.sketch.as_ref().unwrap().committed().unwrap();
+    assert_eq!(inputs[0].name, "1");
+    assert_eq!(inputs[0].motion.rate, "1");
+    assert!((inputs[0].start.parse::<f64>().unwrap() - 60.).abs() < 0.001);
+}
+
 fn slider_angle(app: &Workbench) -> f64 {
     let doc = app.sketch.as_ref().unwrap().committed().unwrap().0;
     doc.bindings
@@ -503,7 +602,7 @@ fn a_sketch_can_start_with_a_slider_and_continue_with_two_links() {
     let (doc, fields) = e.committed().unwrap();
     assert_eq!(doc.mechanism.formal_mobility(), 1);
     assert_eq!(doc.mechanism.pairs.len(), 4);
-    assert!(!fields[0].rotational);
+    assert!(!fields[0].motion.rotational);
 }
 
 #[test]
@@ -517,11 +616,11 @@ fn rail_clicks_reorient_the_slider_and_select_it_as_an_input() {
     assert!(!e.can_calculate() && e.committed().is_none());
     escape(&ctx, &mut app);
     let view = paint(&ctx, &mut app, vec![]);
-    let tool = click(&ctx, &mut app, text_center(&view, "Привод"));
+    let tool = click(&ctx, &mut app, text_center(&view, "Ведущее звено"));
     click(&ctx, &mut app, rightmost_pin(&tool) + egui::vec2(51., 20.));
     let (_, fields) = app.sketch.as_ref().unwrap().committed().unwrap();
     assert_eq!(fields[0].name, "3");
-    assert!(!fields[0].rotational);
+    assert!(!fields[0].motion.rotational);
 }
 
 #[test]
@@ -672,6 +771,69 @@ fn choose_a_mirror_position_on_the_canvas_and_change_your_mind() {
     let side = click(&ctx, &mut app, text_center(&back, "A1"));
     text_center(&side, "80");
     assert!(!app.sketch.as_ref().unwrap().can_calculate());
+}
+
+#[test]
+fn driver_only_edits_keep_the_imported_journal_and_report_selection() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    let journal = app.document.as_ref().unwrap().current_journal().to_bytes();
+    app.selection.points = Some(Vec::new());
+    app.open_sketch();
+    paint(&ctx, &mut app, vec![]);
+    let view = paint(&ctx, &mut app, vec![]);
+    let tool = click(&ctx, &mut app, text_center(&view, "Ведущее звено"));
+    let clockwise = click(&ctx, &mut app, text_center(&tool, "По часовой"));
+    click(&ctx, &mut app, text_center(&clockwise, "Применить"));
+    assert_eq!(app.fields[0].motion.step, "-30");
+    assert!(app.undo.is_empty() && !app.dirty);
+    assert_eq!(app.selection.points, Some(Vec::new()));
+    assert_eq!(
+        app.document.as_ref().unwrap().current_journal().to_bytes(),
+        journal
+    );
+    app.open_sketch();
+    let editor = app.sketch.as_ref().unwrap();
+    assert_eq!(editor.committed().unwrap().1[0].motion.step, "-30");
+}
+
+#[test]
+fn report_filter_edits_the_active_series_in_the_side_panel() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    ctx.global_style_mut(|s| s.animation_time = 0.);
+    let config = analysis::config(&app.fields, 1, false).unwrap();
+    app.series = Some(analysis::calculate(
+        app.model().unwrap().clone(),
+        config,
+        SeriesKind::Analysis,
+    ));
+    paint(&ctx, &mut app, vec![]);
+    let view = paint(&ctx, &mut app, vec![]);
+    let open = click(&ctx, &mut app, text_center(&view, "Состав отчёта"));
+    let links = text_center(&open, "Остальные звенья");
+    let points = text_center(&open, "Пары и точки");
+    let link_checkbox = |view: &egui::FullOutput| {
+        view.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t)
+                    if s.clip_rect.contains(links)
+                        && t.pos.y > links.y
+                        && t.pos.y < points.y - 12. =>
+                {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("one checkbox per optional link in the right panel")
+    };
+    let changed = click(&ctx, &mut app, link_checkbox(&open));
+    assert!(app.selection.links.is_some());
+    assert!(app.selection.points.is_none());
+    click(&ctx, &mut app, link_checkbox(&changed));
+    assert_eq!(app.selection, ReportSelection::default());
+    assert!(app.series.is_some());
 }
 
 #[test]

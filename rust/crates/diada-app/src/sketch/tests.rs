@@ -198,6 +198,16 @@ fn all_fixture_types_and_loads_survive_the_sheet() {
         let mut d = Draft::import(&original, &InputFields::for_model(&original.mechanism));
         let r = Review::check(&mut d, "Test");
         assert!(r.ready.is_some(), "{file:?} {:?} {:?}", r.errors, r.missing);
+        for field in &r.inputs {
+            let (base, _) = r
+                .driver_pair(&d, &field.name)
+                .unwrap_or_else(|| panic!("{file:?}"));
+            assert_eq!(
+                field.motion.rotational,
+                base.kind == PairKind::Revolute,
+                "{file:?}"
+            );
+        }
         let rebuilt = r.ready.unwrap().mechanism;
         assert_eq!(rebuilt, original.mechanism, "{file:?}");
     }
@@ -286,7 +296,7 @@ fn the_slider_can_drive_the_same_mechanism_and_keep_its_location() {
     r.change_driver(&mut d, "3");
     d.drivers[0] = "3".into();
     let slider = checked(&mut d);
-    assert!(!slider.inputs[0].rotational);
+    assert!(!slider.inputs[0].motion.rotational);
     let travel = number(&slider.inputs[0].start).unwrap() * 1000.;
     assert!((travel - pin[0]).abs() < 0.001);
     assert!(distance(d.xy("B").unwrap(), pin) < 0.001);
@@ -359,10 +369,102 @@ fn reopening_uses_the_current_start_even_when_the_di_bytes_did_not_change() {
     let sheet = e.remember();
     let (doc, mut fields) = e.committed().unwrap();
     fields[0].start = "22.5".into();
+    fields[0].motion.rate = "-3".into();
+    fields[0].motion.acceleration = "4.5".into();
+    fields[0].motion.step = "-7.5".into();
     let mut reopened = super::Editor::new(Some((&doc, &fields)));
     reopened.restore_inputs(&sheet, &fields);
     assert!(!reopened.modified());
-    assert_eq!(reopened.committed().unwrap().1[0].start, "22.5");
+    assert_eq!(reopened.committed().unwrap().1, fields);
+    fields[0].motion.set_reversed(false);
+    reopened.restore_inputs(&reopened.remember(), &fields);
+    assert_eq!(reopened.committed().unwrap().1, fields);
+    assert!(!reopened.modified());
+}
+
+#[test]
+fn driver_project_keeps_the_clockwise_series_out_of_the_di_journal() {
+    use crate::analysis::{config, parse};
+    let path = std::env::temp_dir().join(format!("diada-motion-{}.diada", std::process::id()));
+    let mut editor = super::Editor::new(None);
+    editor.preview_example(true);
+    let journal = editor.committed().unwrap().0.journal.to_bytes();
+    editor.capture("sketch-drive-cw");
+    editor.save_project(&path).unwrap();
+    let reopened = super::Editor::open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let (doc, fields) = reopened.committed().unwrap();
+    assert_eq!(doc.journal.to_bytes(), journal);
+    assert_eq!(reopened.positions(), 3);
+    let config = config(&fields, reopened.positions(), false).unwrap();
+    let frames = doc.mechanism.sample_kinematics(&config).unwrap();
+    assert_eq!(frames.len(), 3);
+    for (frame, expected) in frames.iter().zip(["60", "30", "0"]) {
+        assert_eq!(frame.inputs[0].position, parse(expected).unwrap());
+        assert_eq!(frame.inputs[0].rate, parse("-10").unwrap());
+    }
+    let cycle = doc
+        .mechanism
+        .original_motion_configs(config.inputs[0].rate, None, AnalysisMode::Kinematics)
+        .unwrap();
+    assert_eq!(cycle[0].inputs[0].step, parse("-5").unwrap());
+    assert_eq!(cycle[0].inputs[0].rate, parse("-1").unwrap());
+}
+
+#[test]
+fn driver_slider_changes_coordinates_without_reversing_travel_in_world_space() {
+    let mut editor = super::Editor::new(None);
+    editor.capture("sketch-drive-slide");
+    let mut motion = editor.draft.motion_for("3", false);
+    motion.rate = "0,125".into();
+    motion.acceleration = "-0.5".into();
+    motion.step = "2,5".into();
+    editor.draft.motion.insert("3".into(), motion);
+    editor.refresh();
+    for sign in [1., -1., 1.] {
+        let field = &editor.review.inputs[0];
+        let series = field.series().unwrap();
+        let value = |x: Real48| x.load_extended().to_display_f64();
+        assert!((value(series.step) - sign * 0.0025).abs() < 1e-10);
+        assert_eq!(value(series.rate), sign * 0.125);
+        assert_eq!(value(series.rate_derivative), sign * -0.5);
+        editor.set_axis(2, if sign > 0. { 180. } else { 0. });
+        editor.refresh();
+    }
+}
+
+#[test]
+fn driver_signs_are_independent_for_two_inputs() {
+    let input =
+        include_bytes!("../../../../../tests/fixtures/diada-v320-derived/two-inputs-b/SCENE.DI");
+    let source = load_dialogue(&Journal::from_bytes(input), "Two", &TpNumbers).unwrap();
+    let mut fields = InputFields::for_model(&source.mechanism);
+    assert_eq!(fields.len(), 2);
+    fields[1].motion.rate = "+2,5".into();
+    fields[1].motion.acceleration = "−4".into();
+    fields[1].motion.step = "5e-1".into();
+    fields[1].motion.set_reversed(true);
+    let editor = super::Editor::new(Some((&source, &fields)));
+    let (_, inputs) = editor.committed().unwrap();
+    assert_eq!(inputs[0].motion.rate, "1");
+    assert_eq!(inputs[0].motion.step, "30");
+    assert_eq!(inputs[1].motion.rate, "-2,5");
+    assert_eq!(inputs[1].motion.acceleration, "−4");
+    assert_eq!(inputs[1].motion.step, "-5e-1");
+    let second = inputs[1].series().unwrap();
+    assert_eq!(second.step, crate::analysis::parse("-0.5").unwrap());
+    assert_eq!(second.rate, crate::analysis::parse("-2.5").unwrap());
+}
+
+#[test]
+fn driver_invalid_rate_blocks_a_series_and_keeps_the_drawing_available() {
+    let mut editor = super::Editor::new(None);
+    editor.capture("sketch-drive-cw");
+    editor.draft.motion.get_mut("1").unwrap().rate = "-".into();
+    editor.refresh();
+    assert!(editor.valid() && editor.review.pose.is_some());
+    assert!(!editor.can_calculate());
+    assert!(editor.status().contains("«-»"));
 }
 
 #[test]
@@ -593,7 +695,7 @@ fn the_three_slider_examples_have_equivalent_motion_for_a_full_turn() {
         let e = super::Editor::open_example(file);
         assert!(e.can_calculate(), "{file}: {}", e.status());
         let (doc, mut inputs) = e.committed().unwrap();
-        inputs[0].step = "5".into();
+        inputs[0].motion.step = "5".into();
         let config = config(&inputs, 72, true).unwrap();
         let series = calculate(doc.mechanism, config, SeriesKind::Analysis);
         assert_eq!(series.frames.len(), 72);

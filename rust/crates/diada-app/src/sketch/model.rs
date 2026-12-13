@@ -125,11 +125,18 @@ pub struct Draft {
     pub pairs: Vec<Joint>,
     pub ground: String,
     pub drivers: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub motion: BTreeMap<String, crate::analysis::Motion>,
+    #[serde(default = "default_positions")]
+    pub positions: usize,
     pub groups: Vec<[String; 2]>,
     #[serde(with = "super::project::values")]
     pub values: BTreeMap<Key, String>,
     pub forces: bool,
     pub extras: Vec<Extra>,
+}
+fn default_positions() -> usize {
+    12
 }
 impl Default for Draft {
     fn default() -> Self {
@@ -137,6 +144,8 @@ impl Default for Draft {
             pairs: Vec::new(),
             ground: "0".into(),
             drivers: vec!["1".into()],
+            motion: BTreeMap::new(),
+            positions: default_positions(),
             groups: Vec::new(),
             values: BTreeMap::new(),
             forces: false,
@@ -224,6 +233,7 @@ impl Draft {
     }
     pub fn prune_values(&mut self) {
         let links = self.links();
+        self.motion.retain(|name, _| links.contains(name));
         let point = |s: &String| {
             self.pairs.iter().any(|p| p.name == *s) || self.extras.iter().any(|p| p.name == *s)
         };
@@ -507,18 +517,16 @@ impl Draft {
     }
     fn reverse_slider(&mut self, link: &str, offset: Option<f64>, review: &super::Review) {
         for key in [Key::Offset(link.into()), Key::Start(link.into(), false)] {
-            let Some(raw) = self.values.get_mut(&key) else {
-                continue;
-            };
-            let Some(value) = number(raw) else { continue };
-            if value != 0. {
-                let magnitude = raw.trim().trim_start_matches(['+', '-', '−']);
-                *raw = if value > 0. {
-                    format!("-{magnitude}")
-                } else {
-                    magnitude.into()
-                };
+            if let Some(raw) = self.values.get_mut(&key) {
+                crate::analysis::negate(raw);
             }
+        }
+        if self.drivers.iter().any(|name| name == link) || self.motion.contains_key(link) {
+            let mut motion = self.motion_for(link, false);
+            for value in [&mut motion.rate, &mut motion.acceleration, &mut motion.step] {
+                crate::analysis::negate(value);
+            }
+            self.motion.insert(link.to_owned(), motion);
         }
         // An offset slider measures local angles from BC₂, which does not reverse.
         if offset != Some(0.) {

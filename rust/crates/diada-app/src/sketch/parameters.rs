@@ -1,11 +1,17 @@
 use super::model::*;
-use crate::{analysis::InputFields, ui_numbers::compact};
+use crate::{
+    analysis::{InputFields, Motion},
+    ui_numbers::compact,
+};
 use diada_core::*;
 use diada_io::{AnswerValue, FieldPath as F, LoadedDialogue};
 
 /// Shift the decimal point in text, without a binary floating-point round trip.
 fn scale(raw: &str, shift: i32) -> String {
     let text = normalize_number(raw);
+    if text.parse::<f64>().is_err() {
+        return text;
+    }
     let (mantissa, exp) = text.split_once(['e', 'E']).unwrap_or((&text, "0"));
     let Some(exponent) = exp.parse::<i32>().ok().and_then(|e| e.checked_add(shift)) else {
         return text;
@@ -63,7 +69,7 @@ impl Draft {
     pub fn import(loaded: &LoadedDialogue, inputs: &[InputFields]) -> Self {
         let mut d = Self::from_answers(&loaded.mechanism, &loaded.bindings, &loaded.journal);
         for input in inputs {
-            d.set_start(input);
+            d.set_input(input);
         }
         d
     }
@@ -130,9 +136,26 @@ impl Draft {
         }
         d
     }
-    pub fn set_start(&mut self, input: &InputFields) {
-        let k = Key::Start(input.name.clone(), input.rotational);
+    pub fn set_input(&mut self, input: &InputFields) {
+        let k = Key::Start(input.name.clone(), input.motion.rotational);
         self.values.insert(k.clone(), k.display_value(&input.start));
+        self.set_motion(input);
+    }
+
+    pub fn set_motion(&mut self, input: &InputFields) {
+        let mut motion = input.motion.clone();
+        if !motion.rotational {
+            motion.step = scale(&motion.step, 3);
+        }
+        self.motion.insert(input.name.clone(), motion);
+    }
+
+    pub fn motion_for(&self, link: &str, rotational: bool) -> Motion {
+        self.motion
+            .get(link)
+            .filter(|m| m.rotational == rotational)
+            .cloned()
+            .unwrap_or_else(|| Motion::new(rotational))
     }
 }
 impl super::Review {

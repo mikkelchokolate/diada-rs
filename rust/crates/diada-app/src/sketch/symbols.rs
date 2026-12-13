@@ -12,13 +12,32 @@ pub(super) fn arrow(p: &Painter, start: Pos2, end: Pos2, stroke: Stroke) {
     }
     let head = (end - start) / length * (length * 0.38).min(4.5 * stroke.width);
     p.line_segment([start, end - head * 0.65], stroke);
-    let base = end - head;
+    arrowhead(p, end - head, head, stroke.color);
+}
+
+fn arrowhead(p: &Painter, base: Pos2, head: Vec2, color: Color32) {
     let wing = head.rot90() * 0.42;
     p.add(egui::Shape::convex_polygon(
-        vec![end, base + wing, base - wing],
-        stroke.color,
+        vec![base + head, base + wing, base - wing],
+        color,
         Stroke::NONE,
     ));
+}
+
+pub(super) fn turn_arrow(
+    p: &Painter,
+    origin: Pos2,
+    radius: f32,
+    from: f64,
+    sweep: f64,
+    stroke: Stroke,
+) {
+    let end = 27;
+    let radial = |i| axis(from + sweep * f64::from(i) / f64::from(end));
+    let at = |i| origin + radial(i) * radius;
+    p.line((0..=end).map(at).collect(), stroke);
+    let tangent = radial(end).rot90() * sweep.signum() as f32;
+    arrowhead(p, at(end), tangent * (3.7 * stroke.width), stroke.color);
 }
 
 pub(super) struct Symbols<'a> {

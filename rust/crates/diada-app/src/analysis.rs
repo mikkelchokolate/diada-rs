@@ -1,4 +1,3 @@
-//! Input values and series belong to the calculation session, never the canvas.
 use chrono::{Datelike, Timelike};
 use diada_compat::Real48;
 use diada_core::*;
@@ -10,11 +9,59 @@ use diada_io::{
 pub struct InputFields {
     pub link: LinkId,
     pub name: String,
-    pub rotational: bool,
     pub start: String,
+    pub motion: Motion,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Motion {
+    pub rotational: bool,
     pub rate: String,
     pub acceleration: String,
     pub step: String,
+}
+
+impl Motion {
+    pub fn new(rotational: bool) -> Self {
+        Self {
+            rotational,
+            rate: "1".into(),
+            acceleration: "0".into(),
+            step: if rotational { "30" } else { "0" }.into(),
+        }
+    }
+
+    fn negative(value: &str) -> Option<bool> {
+        (!parse(value).ok()?.is_zero()).then(|| value.trim_start().starts_with(['-', '−']))
+    }
+
+    pub fn reversed(&self) -> Option<bool> {
+        Self::negative(&self.rate).or_else(|| Self::negative(&self.step))
+    }
+
+    pub fn opposite_signs(&self) -> bool {
+        matches!((Self::negative(&self.rate), Self::negative(&self.step)), (Some(a), Some(b)) if a != b)
+    }
+
+    pub fn set_reversed(&mut self, reversed: bool) {
+        for value in [&mut self.rate, &mut self.step] {
+            if Self::negative(value) == Some(!reversed) {
+                negate(value);
+            }
+        }
+    }
+}
+
+pub fn negate(value: &mut String) {
+    let Some(negative) = Motion::negative(value) else {
+        return;
+    };
+    let magnitude = value.trim().trim_start_matches(['+', '-', '−']);
+    *value = if negative {
+        magnitude.into()
+    } else {
+        format!("-{magnitude}")
+    };
 }
 
 impl InputFields {
@@ -32,40 +79,32 @@ impl InputFields {
                 Self {
                     link: *id,
                     name: model.links[id.0].name.display(),
-                    rotational: matches!(typ, b'0' | b'2'),
                     start: "0".into(),
-                    rate: "1".into(),
-                    acceleration: "0".into(),
-                    step: if matches!(typ, b'0' | b'2') {
-                        "30"
-                    } else {
-                        "0"
-                    }
-                    .into(),
+                    motion: Motion::new(matches!(typ, b'0' | b'2')),
                 }
             })
             .collect()
     }
     pub fn series(&self) -> Result<InputSeries, String> {
         let start = parse(&self.start)?;
-        let step = parse(&self.step)?;
+        let step = parse(&self.motion.step)?;
         // The historical input routine receives degrees and converts them
         // itself. Link/point geometry, in contrast, is already in radians.
         Ok(InputSeries {
             link: self.link,
             start,
             other_start: step,
-            rate: parse(&self.rate)?,
-            rate_derivative: parse(&self.acceleration)?,
+            rate: parse(&self.motion.rate)?,
+            rate_derivative: parse(&self.motion.acceleration)?,
             step,
         })
     }
 }
 
 pub fn parse(text: &str) -> Result<Real48, String> {
-    diada_compat::parse_real(text.trim().as_bytes()).map_err(|_| {
-        format!("Не удалось прочитать число «{text}». Используйте точку для дробной части.")
-    })
+    let normalized = text.trim().replace(',', ".").replace('−', "-");
+    diada_compat::parse_real(normalized.as_bytes())
+        .map_err(|_| format!("Не удалось прочитать число «{text}»."))
 }
 pub fn config(
     fields: &[InputFields],
@@ -334,7 +373,7 @@ mod tests {
             diada_io::load_dialogue(&diada_io::Journal::from_bytes(input), "SCENE", &TpNumbers)
                 .unwrap();
         let mut fields = InputFields::for_model(&loaded.mechanism);
-        fields[0].step = "5".into();
+        fields[0].motion.step = "5".into();
         let result = calculate(
             loaded.mechanism.clone(),
             config(&fields, 72, false).unwrap(),

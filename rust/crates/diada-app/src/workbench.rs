@@ -32,7 +32,6 @@ enum RunAction {
     Motion,
     Graphs,
     Export,
-    Selection,
 }
 #[derive(Clone)]
 struct Edit {
@@ -87,7 +86,6 @@ pub struct Workbench {
     v_view: View,
     a_view: View,
     selection: ReportSelection,
-    selection_open: bool,
     help: bool,
     gearbox: crate::planetary::Gearbox,
     section: &'static str,
@@ -233,7 +231,6 @@ impl Workbench {
             v_view: Default::default(),
             a_view: Default::default(),
             selection: Default::default(),
-            selection_open: false,
             help: false,
             gearbox: Default::default(),
             section: "Размеры",
@@ -638,6 +635,9 @@ impl Workbench {
         {
             editor.restore_inputs(sheet, &self.fields);
         }
+        if let Some(editor) = &mut self.sketch {
+            editor.restore_positions(self.positions);
+        }
         self.error = None;
         self.edit = None;
         self.playing = false;
@@ -659,17 +659,23 @@ impl Workbench {
             return false;
         };
         if editor.modified() || self.document.is_none() {
-            self.saved_sheet = Some((loaded.journal.to_bytes(), editor.remember()));
-            let previous = self.fields.clone();
-            self.accept(DialogueState::Complete(loaded));
-            self.fields = previous;
-            self.sync_inputs();
-            for (field, input) in self.fields.iter_mut().zip(inputs) {
-                field.start = input.start;
+            self.positions = editor.positions();
+            let sheet = editor.remember();
+            if let Some(doc) = &self.document
+                && doc.loaded().mechanism == loaded.mechanism
+            {
+                self.saved_sheet = Some((doc.current_journal().to_bytes(), sheet));
+                self.dirty = self.sketch_was_dirty;
+                self.begin_series();
+                self.notice = "Параметры расчёта обновлены.".into();
+            } else {
+                self.saved_sheet = Some((loaded.journal.to_bytes(), sheet));
+                self.accept(DialogueState::Complete(loaded));
+                self.dirty = true;
+                self.view = Default::default();
+                self.selection = Default::default();
             }
-            self.dirty = true;
-            self.view = Default::default();
-            self.selection = Default::default();
+            self.fields = inputs;
         } else {
             self.dirty = self.sketch_was_dirty;
             self.notice = "Механизм не изменён.".into();
@@ -1015,8 +1021,8 @@ impl Workbench {
             self.error = Some("Для экспорта выберите файл с расширением .DI.".into());
             return;
         }
-        let doc = if !editor.modified()
-            && let Some(old) = &self.document
+        let doc = if let Some(old) = &self.document
+            && (!editor.modified() || old.loaded().mechanism == loaded.mechanism)
         {
             old.clone()
         } else {
@@ -1120,11 +1126,9 @@ impl Workbench {
         if let Some(document) = &self.document {
             let mut next = InputFields::for_model(&document.loaded().mechanism);
             for field in &mut next {
-                if let Some(old) = self
-                    .fields
-                    .iter()
-                    .find(|old| old.name == field.name && old.rotational == field.rotational)
-                {
+                if let Some(old) = self.fields.iter().find(|old| {
+                    old.name == field.name && old.motion.rotational == field.motion.rotational
+                }) {
                     let id = field.link;
                     *field = old.clone();
                     field.link = id;
@@ -1177,7 +1181,7 @@ impl Workbench {
             .first()
             .ok_or("Не задано ведущее звено.")
             .and_then(|f| {
-                analysis::parse(&f.rate)
+                analysis::parse(&f.motion.rate)
                     .map_err(|_| "Не удалось прочитать скорость ведущего звена.")
             });
         let range = if self.oscillation {
@@ -1491,6 +1495,7 @@ impl Workbench {
             } else if self.structure.is_some() {
                 ui.strong("Ввод структуры");
             } else {
+                ui.visuals_mut().selection.stroke.color = Color32::WHITE;
                 for (tab, label) in [
                     (Tab::Mechanism, "Механизм"),
                     (Tab::Plans, "Планы M / V / A"),
@@ -1727,42 +1732,13 @@ impl Workbench {
                 for input in &mut self.fields {
                     ui.separator();
                     ui.strong(format!("Ведущее звено {}", input.name));
-                    for (label, value, unit) in [
-                        (
-                            "Начальное положение",
-                            &mut input.start,
-                            if input.rotational { "град" } else { "м" },
-                        ),
-                        (
-                            "Скорость",
-                            &mut input.rate,
-                            if input.rotational {
-                                "рад/с"
-                            } else {
-                                "м/с"
-                            },
-                        ),
-                        (
-                            "Ускорение",
-                            &mut input.acceleration,
-                            if input.rotational {
-                                "рад/с²"
-                            } else {
-                                "м/с²"
-                            },
-                        ),
-                        (
-                            "Шаг серии",
-                            &mut input.step,
-                            if input.rotational { "град" } else { "м" },
-                        ),
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.label(label);
-                            ui.add(egui::TextEdit::singleline(value).desired_width(75.0));
-                            ui.small(unit);
+                    ui.push_id(input.link.0, |ui| {
+                        let unit = if input.motion.rotational { "°" } else { "м" };
+                        crate::sketch::motion_fields(ui, &mut input.motion, unit, |ui, width| {
+                            ui.add_sized([width, 24.], egui::TextEdit::singleline(&mut input.start)
+                                .desired_width(width - 10.));
                         });
-                    }
+                    });
                 }
                 ui.horizontal(|ui| {
                     ui.label("Положений");
@@ -1783,14 +1759,21 @@ impl Workbench {
                     {
                         command = Some(RunAction::Calculate);
                     }
-                    if ui.button("Стандартные 12").clicked() {
+                    if ui.button("Стандартные 12")
+                        .on_hover_text("Сбросить параметры. Для кривошипа — от 0° против часовой стрелки, шаг 30°, скорость 1 рад/с, ускорение 0.")
+                        .clicked() {
                         command = Some(RunAction::Standard);
                     }
                 });
                 ui.separator();
-                ui.strong("Движение и графики");
-                ui.checkbox(&mut self.oscillation, "Качание");
-                if self.oscillation {
+                let single = self.fields.len() == 1;
+                let rotating = self.fields.first().is_some_and(|f| f.motion.rotational);
+                let cyclic = single && rotating;
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Движение и графики");
+                    ui.add_enabled(cyclic, egui::Checkbox::new(&mut self.oscillation, "Качание"));
+                });
+                if cyclic && self.oscillation {
                     ui.horizontal(|ui| {
                         ui.label("От");
                         ui.add(
@@ -1800,40 +1783,46 @@ impl Workbench {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.motion_end).desired_width(65.0),
                         );
-                        ui.small(if self.fields.first().is_some_and(|f| f.rotational) {
-                            "град"
-                        } else {
-                            "м"
-                        });
+                        ui.label("°");
                     });
                 }
-                let rotating = self.fields.first().is_some_and(|f| f.rotational);
-                ui.small(if rotating {
-                    "Движение: знак скорости сохраняется, |ω| = 1. Графики: ω = 1, ε = 0."
-                } else {
-                    "Графики: v = 1, a = 0. Циклическое движение требует вращательного входа."
-                });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(self.receiver.is_none(), egui::Button::new("Движение · 72"))
+                        .add_enabled(cyclic && self.receiver.is_none(), egui::Button::new("Движение · 72"))
+                        .on_hover_text("Скорость −1 рад/с при отрицательной скорости звена и +1 рад/с в остальных случаях. Ускорение 0.")
                         .clicked()
                     {
                         command = Some(RunAction::Motion);
                     }
                     if ui
                         .add_enabled(
-                            self.receiver.is_none(),
+                            single && self.receiver.is_none(),
                             egui::Button::new(if rotating {
                                 "Графики · 0–360°"
                             } else {
                                 "Графики · 0–360 м"
                             }),
                         )
+                        .on_hover_text(if rotating {
+                            "Для графиков скорость всегда +1 рад/с, ускорение 0, шаг +5°."
+                        } else {
+                            "Для графиков скорость всегда +1 м/с, ускорение 0, шаг +5 м."
+                        })
                         .clicked()
                     {
                         command = Some(RunAction::Graphs);
                     }
                 });
+                let hint = if !single {
+                    "Для нескольких ведущих звеньев используйте «Рассчитать»."
+                } else if !rotating {
+                    "Для ползуна задайте ход и шаг в метрах и нажмите «Рассчитать»."
+                } else if self.oscillation {
+                    "Сначала укажите меньший угол, затем больший. На каждый проход — 72 положения."
+                } else {
+                    "Полный оборот от 0° с шагом 5°. Знак скорости задаёт направление."
+                };
+                ui.label(RichText::new(hint).size(13.));
                 ui.separator();
                 if ui
                     .add_enabled(self.series.is_some(), egui::Button::new("Отчёт .DIF…"))
@@ -1841,9 +1830,11 @@ impl Workbench {
                 {
                     command = Some(RunAction::Export);
                 }
-                if ui.button("Состав отчёта…").clicked() {
-                    command = Some(RunAction::Selection);
-                }
+                ui.add_enabled_ui(self.series.is_some(), |ui| {
+                    egui::CollapsingHeader::new("Состав отчёта")
+                        .default_open(self.capture.as_ref().is_some_and(|c| c.view == "report"))
+                        .show(ui, |ui| self.report_selection(ui));
+                }).response.on_disabled_hover_text("Сначала рассчитайте серию.");
             });
         if previous
             != (
@@ -1870,7 +1861,6 @@ impl Workbench {
             Some(RunAction::Motion) => self.motion(),
             Some(RunAction::Graphs) => self.graph_series(),
             Some(RunAction::Export) => self.export_report(),
-            Some(RunAction::Selection) => self.selection_open = true,
             None => {}
         }
     }
@@ -1891,6 +1881,7 @@ impl Workbench {
         );
         ui.horizontal(|ui| {
             ui.strong("Параметры механизма");
+            ui.visuals_mut().selection.stroke.color = Color32::WHITE;
             for section in ["Размеры", "Нагрузки", "Структура"] {
                 ui.selectable_value(&mut self.section, section, section);
             }
@@ -2157,24 +2148,24 @@ impl Workbench {
                     format!(
                         "{}: {} = {} {}; {} = {}; {} = {}",
                         field.map(|f| f.name.as_str()).unwrap_or("?"),
-                        if field.is_some_and(|f| f.rotational) {
+                        if field.is_some_and(|f| f.motion.rotational) {
                             "φ"
                         } else {
                             "s"
                         },
                         number(input.position),
-                        if field.is_some_and(|f| f.rotational) {
+                        if field.is_some_and(|f| f.motion.rotational) {
                             "°"
                         } else {
                             "м"
                         },
-                        if field.is_some_and(|f| f.rotational) {
+                        if field.is_some_and(|f| f.motion.rotational) {
                             "ω"
                         } else {
                             "v"
                         },
                         number(input.rate),
-                        if field.is_some_and(|f| f.rotational) {
+                        if field.is_some_and(|f| f.motion.rotational) {
                             "ε"
                         } else {
                             "a"
@@ -2194,7 +2185,7 @@ impl Workbench {
         if !self.playback_lit {
             return None;
         }
-        let phase = if let Some(crank) = self.fields.iter().find(|field| field.rotational) {
+        let phase = if let Some(crank) = self.fields.iter().find(|field| field.motion.rotational) {
             let model = match &series.frames[self.current] {
                 Ok(frame) => &frame.mechanism,
                 Err(_) => series.failed_previews.get(self.current)?.as_ref()?,
@@ -2678,74 +2669,79 @@ impl Workbench {
             ui.label("Выполните расчёт положения или серии.");
         }
     }
-    fn selection_dialog(&mut self, ctx: &egui::Context) {
-        let Some(frame) = self
-            .series
-            .as_ref()
-            .and_then(|s| s.frames.iter().find_map(|f| f.as_ref().ok()))
-        else {
-            if self.selection_open {
-                self.error = Some("Сначала выполните расчёт для выбора объектов отчёта.".into());
-                self.selection_open = false;
+    fn report_selection(&mut self, ui: &mut egui::Ui) {
+        let Some(series) = &self.series else { return };
+        let Some(frame) = series.frames.iter().flatten().next() else {
+            ui.label("Нет рассчитанных положений.");
+            return;
+        };
+        let forces = series.config.mode == AnalysisMode::Kinetostatics;
+        let Ok(report) = diada_io::position_report(frame, forces) else {
+            ui.label("Не удалось подготовить список объектов.");
+            return;
+        };
+        if let Some(first) = report.links.first() {
+            ui.label(
+                RichText::new(format!(
+                    "Ведущее звено {} входит в отчёт всегда.",
+                    first.name.text()
+                ))
+                .size(13.),
+            );
+        }
+        for (label, names, selection) in [
+            (
+                "Остальные звенья",
+                report
+                    .links
+                    .iter()
+                    .skip(1)
+                    .map(|v| v.name)
+                    .collect::<Vec<_>>(),
+                &mut self.selection.links,
+            ),
+            (
+                "Пары и точки",
+                report.points.iter().map(|v| v.name).collect(),
+                &mut self.selection.points,
+            ),
+            (
+                "Реакции",
+                report.reactions.iter().map(|v| v.name).collect(),
+                &mut self.selection.reactions,
+            ),
+        ] {
+            if names.is_empty() {
+                continue;
             }
-            return;
-        };
-        let Ok(report) = diada_io::position_report(
-            frame,
-            self.series
-                .as_ref()
-                .is_some_and(|s| s.config.mode == AnalysisMode::Kinetostatics),
-        ) else {
-            return;
-        };
-        egui::Window::new("Состав отчёта")
-            .open(&mut self.selection_open)
-            .show(ctx, |ui| {
-                ui.label("Порядок строк — как в оригинале. Первое ведущее звено выводится всегда.");
-                for (label, names, selection) in [
-                    (
-                        "Звенья",
-                        report.links.iter().map(|v| v.name).collect::<Vec<_>>(),
-                        &mut self.selection.links,
-                    ),
-                    (
-                        "Пары и точки",
-                        report.points.iter().map(|v| v.name).collect::<Vec<_>>(),
-                        &mut self.selection.points,
-                    ),
-                    (
-                        "Реакции",
-                        report.reactions.iter().map(|v| v.name).collect::<Vec<_>>(),
-                        &mut self.selection.reactions,
-                    ),
-                ] {
-                    ui.separator();
-                    ui.strong(label);
-                    ui.horizontal(|ui| {
-                        let mut all = selection.is_none();
-                        if ui.checkbox(&mut all, "Все").changed() {
-                            *selection = if all { None } else { Some(Vec::new()) };
+            ui.horizontal(|ui| {
+                ui.strong(label);
+                let mut all = selection.is_none();
+                let partial = selection.as_ref().is_some_and(|s| !s.is_empty());
+                if ui
+                    .add(egui::Checkbox::new(&mut all, "Все").indeterminate(partial))
+                    .changed()
+                {
+                    *selection = (!all).then(Vec::new);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for &name in &names {
+                    let mut checked = selection.as_ref().is_none_or(|s| s.contains(&name));
+                    if ui.checkbox(&mut checked, name.text()).changed() {
+                        let selected = selection.get_or_insert_with(|| names.clone());
+                        if checked {
+                            selected.push(name);
+                        } else {
+                            selected.retain(|n| *n != name);
                         }
-                        if ui.button("Ничего").clicked() {
-                            *selection = Some(Vec::new());
+                        if names.iter().all(|n| selected.contains(n)) {
+                            *selection = None;
                         }
-                    });
-                    if let Some(selected) = selection {
-                        ui.horizontal_wrapped(|ui| {
-                            for name in names {
-                                let mut checked = selected.contains(&name);
-                                if ui.checkbox(&mut checked, name.text()).changed() {
-                                    if checked {
-                                        selected.push(name)
-                                    } else {
-                                        selected.retain(|n| *n != name)
-                                    }
-                                }
-                            }
-                        });
                     }
                 }
             });
+        }
     }
     fn modal(&mut self, ctx: &egui::Context) {
         if let Some(action) = self.pending {
@@ -2984,7 +2980,6 @@ impl eframe::App for Workbench {
         if let Some((button, angle)) = glow {
             crate::playback_glow::paint(ui.painter(), button, angle);
         }
-        self.selection_dialog(&ctx);
         self.modal(&ctx);
         if let Some(capture) = self.capture.as_ref().filter(|c| {
             matches!(
@@ -3022,13 +3017,14 @@ impl eframe::App for Workbench {
                 ui.label("Выберите «Ползун» и укажите шарнир или место на поле. Задайте направление мышью или введите угол и нажмите Enter. Угол отсчитывается от +X против часовой стрелки. Для оси вниз задайте −90°.");
                 ui.label("Дважды щёлкните по направляющей, чтобы повернуть её вокруг шарнира. Чтобы сохранить точку C₁ на оси, меняйте угол в таблице. «Развернуть» меняет направление стрелки на противоположное.");
                 ui.label("Нажмите «Ввести координаты» и вставьте столбцы X и Y в ячейку X. Задайте размеры в миллиметрах, углы в градусах. Пустое поле или ? оставляет величину неизвестной. Вычисленные числа выделены бирюзовым. Если есть два положения, выберите точку на чертеже.");
-                ui.label("Во вкладке «Связи» задайте пары, стойку и входы. Программа подберёт диады. Для ручного ввода снимите флажок автоподбора. Точки, центры масс и нагрузки находятся на вкладке «Точки и силы».");
+                ui.label("На вкладке «Связи» задайте пары, стойку и ведущие звенья. Программа подберёт диады. Для ручного ввода снимите флажок автоподбора. Точки, центры масс и нагрузки находятся на вкладке «Точки и силы».");
+                ui.label("Нажмите «Ведущее звено» и выберите кривошип или ползун. Для вращения по часовой стрелке нажмите «По часовой». Скорость и шаг получат знак минус, нулевые значения сохранятся. При начальном угле 60° и шаге −30° первые три положения — 60°, 30°, 0°.");
                 ui.separator();
                 ui.label("Колесо меняет масштаб, перетаскивание фона сдвигает чертёж. Shift привязывает курсор к сетке. Щёлкните по размеру для ввода числа или перетащите шарнир с Alt для изменения размеров.");
                 ui.label("Ctrl+N создаёт эскиз. Ctrl+O открывает файл. Ctrl+S сохраняет, Ctrl+Shift+S вызывает «Сохранить как…». Ctrl+Z и Ctrl+Y отменяют и возвращают действия.");
-                ui.label("Файл .diada сохраняет эскиз с исходными данными и пропусками. Файл .DI содержит размеры механизма в метрах. Отчёт .DIF предназначен для чтения и печати.");
+                ui.label("Сохраните эскиз в .diada, чтобы оставить исходные данные, пропуски и параметры серии. Формат .DI хранит размеры в метрах и не содержит параметров серии. В разделе «Состав отчёта» после расчёта выберите, какие результаты записать в .DIF.");
                 ui.separator();
-                ui.label("Для расчёта задайте положение, скорость, ускорение и шаг входов. Стандартная серия содержит 12 положений через 30°. Движение занимает 72 кадра на проход. Графики строятся по 73 точкам от 0 до 360°. Стрелки влево и вправо переключают положения.");
+                ui.label("«Стандартные 12» сбрасывает параметры кривошипа и задаёт вращение против часовой стрелки с шагом 30°. В режиме «Движение · 72» направление полного оборота зависит от знака скорости. Графики для кривошипа строятся по 73 точкам от 0 до 360°. Стрелки влево и вправо переключают положения.");
             });
         }
     }

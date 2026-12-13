@@ -6,6 +6,27 @@ const AXIS: Color32 = Color32::from_rgb(147, 161, 171);
 const ORANGE: Color32 = Color32::from_rgb(178, 70, 21);
 
 impl Scene {
+    fn rotation(&mut self, p: &Painter, pivot: Pos2, angle: f64, reversed: bool) {
+        let sign = if reversed { -1. } else { 1. };
+        let sweep = sign * 96.;
+        let radius = 39.;
+        let at = |start, i| pivot + symbols::axis(start + sweep * f64::from(i) / 8.) * radius;
+        let clip = p.clip_rect().shrink(6.);
+        let start = [18., -126., 58., -166.]
+            .map(|offset| angle + sign * offset)
+            .into_iter()
+            .min_by_key(|&start| {
+                (0..=9)
+                    .map(|i| self.arrow_clearance(clip, at(start, i)))
+                    .sum::<usize>()
+            })
+            .unwrap();
+        symbols::turn_arrow(p, pivot, radius, start, sweep, Stroke::new(2.2, TEAL));
+        for i in 0..=8 {
+            self.line(at(start, i), at(start, i + 1), 5.);
+        }
+    }
+
     fn support(&mut self, p: &Painter, center: Pos2) {
         let mut direction = Vec2::ZERO;
         for &(a, b, _) in &self.bodies {
@@ -53,6 +74,14 @@ impl Scene {
         self.line(center - u * 28., center + u * 28., 16.);
     }
 
+    fn arrow_clearance(&self, clip: Rect, point: Pos2) -> usize {
+        if !clip.contains(point) {
+            return 20;
+        }
+        let area = Rect::from_center_size(point, Vec2::splat(9.));
+        self.obstacles.iter().filter(|o| o.intersects(area)).count()
+    }
+
     fn arrow_start(&self, rect: Rect, at: Pos2, u: Vec2) -> Pos2 {
         let n = -u.rot90() * 9.;
         let positions = [
@@ -65,14 +94,7 @@ impl Scene {
             .into_iter()
             .min_by_key(|start| {
                 (0..=5)
-                    .map(|i| {
-                        let pt = *start + u * (i as f32 * 7.8);
-                        if !rect.shrink(5.).contains(pt) {
-                            return 20;
-                        }
-                        let area = Rect::from_center_size(pt, Vec2::splat(9.));
-                        self.obstacles.iter().filter(|o| o.intersects(area)).count()
-                    })
+                    .map(|i| self.arrow_clearance(rect.shrink(5.), *start + u * (i as f32 * 7.8)))
                     .sum::<usize>()
             })
             .unwrap()
@@ -315,6 +337,7 @@ impl Editor {
             scene.axes(p, rect, origin);
         }
         let d = &self.draft;
+        let dimensions = self.dimensions && self.tool != Tool::Drive;
         let hovered = mouse.and_then(|m| self.closest(rect, m));
         let rotating_pin = aim.and_then(|a| a.pin.index());
         let rotating = rotating_pin.and_then(|i| d.slider_at(i));
@@ -464,7 +487,7 @@ impl Editor {
                 }
                 let mid = a.lerp(b, 0.5);
                 let key = Key::Length(l.clone());
-                if self.dimensions && self.review.params.contains(&key) {
+                if dimensions && self.review.params.contains(&key) {
                     let val = self.review.value(d, &key);
                     let text = format!("{} мм", val.map_or_else(|| "?".to_string(), short));
                     scene.label(
@@ -484,9 +507,7 @@ impl Editor {
                         scene.bodies.push((end, *pt, l.clone()));
                     }
                     let k = Key::Radius(l.clone(), j.name.clone());
-                    if self.dimensions
-                        && let Some(s) = d.values.get(&k)
-                    {
+                    if dimensions && let Some(s) = d.values.get(&k) {
                         scene.label(
                             p,
                             format!("{} мм", s.replace('.', ",")),
@@ -547,8 +568,15 @@ impl Editor {
                 || a + u * (pin - a).dot(u),
                 |n| view(millimetres(n.position)),
             );
-            let arrow = (guide.has(&d.ground) && angle.is_some())
-                .then(|| scene.arrow_start(rect, center, u));
+            let driver = candidate
+                .filter(|(link, _)| self.tool == Tool::Drive && d.drivers.contains(link))
+                .map(|(link, _)| d.motion_for(link, false));
+            let movement = driver.as_ref().and_then(crate::analysis::Motion::reversed);
+            let direction = if movement == Some(true) { -u } else { u };
+            let arrow = (guide.has(&d.ground)
+                && angle.is_some()
+                && (self.tool != Tool::Drive || movement.is_some()))
+            .then(|| scene.arrow_start(rect, center, direction));
             if guide.has(&d.ground)
                 && matches!(self.tool, Tool::Slider | Tool::Select | Tool::Drive)
                 && let (Some((l, _)), Some(mouse)) = (candidate, mouse)
@@ -559,7 +587,8 @@ impl Editor {
                     || (along <= 64. && (across - 20.).abs() <= 8.)
                     || arrow.is_some_and(|start| {
                         let relative = mouse - start;
-                        (-3. ..=43.).contains(&relative.dot(u)) && relative.dot(n).abs() <= 6.
+                        (-3. ..=43.).contains(&relative.dot(direction))
+                            && relative.dot(n).abs() <= 6.
                     })
                 {
                     scene.slider_hit = d
@@ -576,7 +605,7 @@ impl Editor {
                 .slider_hit
                 .is_some_and(|i| candidate.is_some_and(|(l, _)| d.pairs[i].has(l)));
             if let Some(arrow) = arrow {
-                if self.dimensions
+                if dimensions
                     && let Some(reference) = self.review.point(d, &guide.name).map(view)
                     && reference.distance(center) > 48.
                 {
@@ -595,14 +624,24 @@ impl Editor {
                         );
                     }
                 }
-                scene.direction(p, arrow, u, if hovered { TEAL } else { INK });
+                if driver.is_some() {
+                    let end = arrow + direction * 38.;
+                    symbols::arrow(p, arrow, end, Stroke::new(2.3, TEAL));
+                    scene.line(arrow, end, 6.);
+                } else {
+                    scene.direction(p, arrow, u, if hovered { TEAL } else { INK });
+                }
             }
             scene.carriage(
                 p,
                 center,
                 u,
                 guide.has(&d.ground),
-                if hovered { TEAL } else { INK },
+                if hovered || driver.is_some() {
+                    TEAL
+                } else {
+                    INK
+                },
             );
             if let Some((l, _)) = candidate {
                 scene
@@ -618,7 +657,7 @@ impl Editor {
                         INK,
                     );
                 }
-                if guide.has(&d.ground) && pin.distance(center) > 4. && self.dimensions {
+                if guide.has(&d.ground) && pin.distance(center) > 4. && dimensions {
                     let key = Key::Offset(l.clone());
                     let value = self.review.value(d, &key);
                     scene.label(
@@ -640,7 +679,7 @@ impl Editor {
                 }
             }
             scene.label(p, guide.name.clone(), None, center + n * 20., n * 23., INK);
-            if self.dimensions && guide.has(&d.ground) {
+            if dimensions && guide.has(&d.ground) {
                 let k = if angle.is_some() && n.x.abs() < 1e-6 {
                     Some(Key::Y(guide.name.clone()))
                 } else if angle.is_some() && n.y.abs() < 1e-6 {
@@ -813,6 +852,17 @@ impl Editor {
                     p.circle_filled(xy, 3.6, col);
                     scene.block(xy, Vec2::splat(9.));
                     scene.label(p, q.name.display(), None, xy, vec2(15., 14.), col);
+                }
+            }
+        }
+        if self.tool == Tool::Drive {
+            for link in &d.drivers {
+                if let Some((base, end)) = self.review.driver_pair(d, link)
+                    && base.kind == PairKind::Revolute
+                    && let (Some(a), Some(b)) = (base.xy, end.xy)
+                    && let Some(reversed) = d.motion_for(link, true).reversed()
+                {
+                    scene.rotation(p, view(a), bearing(a, b), reversed);
                 }
             }
         }

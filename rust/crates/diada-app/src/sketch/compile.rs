@@ -314,8 +314,12 @@ impl Review {
         };
         let mut fields = InputFields::for_model(&doc.mechanism);
         for f in &mut fields {
-            let k = Key::Start(f.name.clone(), f.rotational);
+            let k = Key::Start(f.name.clone(), f.motion.rotational);
             f.start = self.numeric(d, &k);
+            f.motion = d.motion_for(&f.name, f.motion.rotational);
+            if !f.motion.rotational {
+                f.motion.step = k.to_legacy(&f.motion.step);
+            }
         }
         if !self.errors.is_empty() || self.missing.iter().any(|k| !matches!(k, Key::Start(..))) {
             return Ok(());
@@ -324,7 +328,7 @@ impl Review {
             for f in &mut fields {
                 if self
                     .missing
-                    .contains(&Key::Start(f.name.clone(), f.rotational))
+                    .contains(&Key::Start(f.name.clone(), f.motion.rotational))
                 {
                     f.start.clear();
                 }
@@ -374,6 +378,11 @@ impl Review {
                     "{which} не собирается в начальном положении. Проверьте угол, размеры и сборку."
                 ));
             }
+        }
+        if self.warning.is_none()
+            && let Err(error) = analysis::config(&fields, d.positions, d.forces)
+        {
+            self.warning = Some(format!("Ведущее звено. {error}"));
         }
         self.inputs = fields;
         self.ready = Some(doc);

@@ -265,13 +265,26 @@ impl Facts<'_> {
     }
 }
 impl Review {
-    pub fn change_driver(&self, d: &mut Draft, l: &str) {
-        let Some(pose) = &self.pose else { return };
-        let ends = primary(d, l, Some(pose));
-        let Some(base) = ends.iter().find(|p| p.has(&d.ground)) else {
-            return;
+    pub fn driver_pair<'a>(&self, d: &'a Draft, l: &str) -> Option<(&'a Joint, &'a Joint)> {
+        let ends = primary(d, l, self.pose.as_ref());
+        let [a, b] = ends.as_slice() else { return None };
+        let fixed = |joint: &Joint| {
+            d.pairs
+                .iter()
+                .any(|p| p.name == joint.name && p.has(&d.ground))
         };
-        let Some(other) = ends.iter().find(|p| !p.has(&d.ground)) else {
+        match (fixed(a), fixed(b)) {
+            (true, _) => Some((a, b)),
+            (false, true) => Some((b, a)),
+            (false, false) => None,
+        }
+    }
+
+    pub fn change_driver(&self, d: &mut Draft, l: &str) {
+        if self.pose.is_none() {
+            return;
+        }
+        let Some((base, other)) = self.driver_pair(d, l) else {
             return;
         };
         let (Some(a), Some(b)) = (base.xy, other.xy) else {
