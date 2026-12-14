@@ -1626,3 +1626,84 @@ fn clearing_manual_selection_preserves_the_required_draft_question_and_answers()
         accepted.assert_unchanged(&app);
     }
 }
+
+#[test]
+fn cam_workflow_preserves_the_open_sketch_and_its_dirty_flag() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    ctx.global_style_mut(|s| s.animation_time = 0.);
+    app.open_sketch();
+    app.sketch.as_mut().unwrap().capture("sketch-slider");
+    app.dirty = true;
+    let original = app
+        .sketch
+        .as_ref()
+        .unwrap()
+        .committed()
+        .unwrap()
+        .0
+        .mechanism;
+    paint(&ctx, &mut app, vec![]);
+    let start = paint(&ctx, &mut app, vec![]);
+    let mut frame = click(&ctx, &mut app, text_center(&start, "Кулачок"));
+    assert!(app.cam.is_open() && !app.gearbox.is_open());
+    for (tab, label) in [
+        ("ОДР и размеры", "ОДР III"),
+        ("I  Против часовой", "ОДР I"),
+        ("II  По часовой", "ОДР II"),
+        ("I  Поступательный", "Подобрать смещение e"),
+        ("III  Пересечение", "ОДР III"),
+        ("Профили", "Обращение движения"),
+        ("Движение механизма", "τ"),
+        ("Угол давления", "К максимуму"),
+        ("Формулы", "Расчёт с подстановкой"),
+        ("Таблица", "Сохранить CSV…"),
+        ("Лист 4", "Сохранить SVG…"),
+        ("+", "150%"),
+        ("Вписать", "100%"),
+        ("Диаграммы", "Кинематические диаграммы"),
+        ("Пуск", "Пауза"),
+        ("Пауза", "Пуск"),
+    ] {
+        frame = click(&ctx, &mut app, text_center(&frame, tab));
+        text_center(&frame, label);
+    }
+    escape(&ctx, &mut app);
+    assert!(!app.cam.is_open());
+    assert!(app.dirty);
+    assert_eq!(
+        app.sketch
+            .as_ref()
+            .unwrap()
+            .committed()
+            .unwrap()
+            .0
+            .mechanism,
+        original
+    );
+}
+
+#[test]
+fn cam_buttons_and_sheet_fit_the_smallest_supported_window() {
+    for editing in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = loaded(&ctx);
+        if editing {
+            app.open_sketch();
+        }
+        let size = egui::vec2(840., 560.);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        paint_at_size(&ctx, &mut app, vec![], size);
+        let frame = paint_at_size(&ctx, &mut app, vec![], size);
+        let launcher = text_center(&frame, "Кулачок");
+        assert!(screen.shrink(27.).contains(launcher), "{launcher:?}");
+        app.cam.select_capture("cam-sheet", 0, &ctx);
+        paint_at_size(&ctx, &mut app, vec![], size);
+        let frame = paint_at_size(&ctx, &mut app, vec![], size);
+        for button in ["‹ Назад", "Сохранить SVG…", "Пуск", "Реверс", "1:1"]
+        {
+            let at = text_center(&frame, button);
+            assert!(screen.contains(at), "{button} {at:?}");
+        }
+    }
+}

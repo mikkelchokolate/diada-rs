@@ -96,6 +96,7 @@ pub struct Workbench {
     selection: ReportSelection,
     help: bool,
     gearbox: crate::planetary::Gearbox,
+    cam: crate::cam::Cam,
     section: &'static str,
     graph: crate::plots::GraphChoice,
     capture: Option<crate::capture::Capture>,
@@ -249,6 +250,7 @@ impl Workbench {
             selection: Default::default(),
             help: false,
             gearbox: Default::default(),
+            cam: Default::default(),
             section: "Размеры",
             graph: Default::default(),
             capture: crate::capture::Capture::from_args(),
@@ -1505,7 +1507,15 @@ impl Workbench {
             if let Some(editor) = &mut self.sketch {
                 editor.ribbon(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.gearbox.launch_button(ui)
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(166., 80.),
+                        egui::Layout::top_down(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.;
+                            self.gearbox.launch_button(ui);
+                            self.cam.launch_button(ui, false);
+                        },
+                    );
                 });
                 return;
             } else if self.structure.is_some() {
@@ -1535,6 +1545,7 @@ impl Workbench {
             }
             ui.checkbox(&mut self.view.grid, "Сетка");
             self.gearbox.launch_button(ui);
+            self.cam.launch_button(ui, true);
             if self.receiver.is_some() {
                 ui.spinner();
                 ui.label("Расчёт…");
@@ -1644,11 +1655,12 @@ impl Workbench {
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.answer).desired_width(f32::INFINITY),
                     );
-                    if self.focus && !self.gearbox.is_open() {
+                    if self.focus && !self.gearbox.is_open() && !self.cam.is_open() {
                         response.request_focus();
                         self.focus = false;
                     }
                     let enter = !self.gearbox.is_open()
+                        && !self.cam.is_open()
                         && (response.has_focus() || response.lost_focus())
                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
@@ -2903,13 +2915,23 @@ impl eframe::App for Workbench {
         {
             self.notice.clear();
         }
-        if !self.gearbox.is_open() {
+        if !self.gearbox.is_open() && !self.cam.is_open() {
             self.shortcuts(&ctx);
         }
         if ctx.input(|i| i.viewport().close_requested()) && self.dirty && self.capture.is_none() {
             self.gearbox.close();
+            self.cam.close();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending = Some(Action::Close);
+        }
+        if let Some(cap) = self.capture.as_ref().filter(|c| c.view.starts_with("cam-")) {
+            self.cam.select_capture(&cap.view, cap.frame, &ctx);
+        }
+        if self.cam.show(ui) {
+            if let Some(cap) = &mut self.capture {
+                cap.update(&ctx, true);
+            }
+            return;
         }
         if self.playing && self.capture.is_none() {
             if let Some(series) = &self.series
@@ -3023,6 +3045,7 @@ impl eframe::App for Workbench {
             }
         }
         self.gearbox.show(&ctx);
+        self.cam.entrance(&ctx);
         if let Some(capture) = &mut self.capture {
             capture.update(
                 &ctx,
