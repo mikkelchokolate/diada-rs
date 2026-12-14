@@ -1,3 +1,4 @@
+mod condition;
 mod controls;
 mod diagrams;
 mod entrance;
@@ -6,6 +7,7 @@ mod geometry;
 mod motion;
 mod profiles;
 mod relation;
+mod setup;
 mod sheet;
 mod sheet4;
 mod sizes;
@@ -14,6 +16,7 @@ mod synthesis;
 #[cfg(test)]
 mod tests;
 
+use condition::Condition;
 use eframe::egui::{self, Align2, Color32, RichText, Stroke, Ui, pos2, vec2};
 use geometry::{Follower, Point, pt, unit};
 use motion::{Cycle, Law, Motion, Shape};
@@ -51,6 +54,7 @@ fn num(x: f64) -> String {
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum View {
     #[default]
+    Setup,
     Diagrams,
     Region,
     Profiles,
@@ -63,11 +67,11 @@ enum View {
 pub struct Cam {
     opened_at: Option<f64>,
     origin: egui::Pos2,
-    spec: Spec,
+    input: Condition,
+    previous: Option<Condition>,
     computed: Option<(Spec, Result<Solution, &'static str>)>,
     view: View,
-    equal_phases: bool,
-    same_law: bool,
+    edit_return: bool,
     construction: bool,
     domain: relation::Domain,
     full_turn: bool,
@@ -76,7 +80,7 @@ pub struct Cam {
     real_time: bool,
     degrees: f64,
     notice: String,
-    zoom: f32,
+    sheet_view: sheet4::Viewport,
 }
 
 impl Default for Cam {
@@ -84,11 +88,11 @@ impl Default for Cam {
         Self {
             opened_at: None,
             origin: egui::Pos2::ZERO,
-            spec: Spec::default(),
+            input: Condition::default(),
+            previous: None,
             computed: None,
-            view: View::Diagrams,
-            equal_phases: true,
-            same_law: true,
+            view: View::Setup,
+            edit_return: false,
             construction: true,
             domain: relation::Domain::Common,
             full_turn: false,
@@ -97,7 +101,7 @@ impl Default for Cam {
             real_time: false,
             degrees: 0.,
             notice: String::new(),
-            zoom: 1.,
+            sheet_view: sheet4::Viewport::default(),
         }
     }
 }
@@ -111,6 +115,24 @@ impl Cam {
         self.playing = false;
     }
 
+    fn replace_input(&mut self, input: Condition, view: View) {
+        let old = std::mem::replace(&mut self.input, input);
+        if old != Condition::default() {
+            self.previous = Some(old);
+        }
+        self.computed = None;
+        self.view = view;
+        self.edit_return = false;
+        self.construction = true;
+        self.domain = relation::Domain::Common;
+        self.full_turn = false;
+        self.degrees = 0.;
+        self.reverse = false;
+        self.playing = false;
+        self.sheet_view = sheet4::Viewport::default();
+        self.notice.clear();
+    }
+
     pub fn select_capture(&mut self, view: &str, frame: usize, ctx: &egui::Context) {
         let entrance = view == "cam-open";
         self.opened_at =
@@ -121,8 +143,21 @@ impl Cam {
         } else {
             (frame as f64 / 4.).min(360.)
         };
+        let small_example = view.ends_with("-47v");
+        let blank = view == "cam-condition";
+        let view = view.trim_end_matches("-47v").trim_end_matches("-75v");
+        if entrance || blank {
+            self.view = View::Setup;
+            return;
+        }
+        self.input = if small_example {
+            Condition::example_47v()
+        } else {
+            Condition::example_75v()
+        };
         if view.contains("linear") {
-            self.spec.follower = Follower::Translating { offset: Some(10.) };
+            self.input.set_rocker(false);
+            self.input.offset = "10".into();
         }
         self.domain = match view {
             "cam-region-i" | "cam-region-i-linear" => relation::Domain::Counterclockwise,
@@ -130,6 +165,7 @@ impl Cam {
             _ => relation::Domain::Common,
         };
         self.view = match view.trim_end_matches("-linear") {
+            "cam-condition" => View::Setup,
             "cam-region" | "cam-region-i" | "cam-region-ii" => View::Region,
             "cam-profiles" | "cam-motion" => View::Profiles,
             "cam-pressure" => View::Pressure,
@@ -181,11 +217,18 @@ impl Cam {
                     .id_salt("cam_inputs_scroll")
                     .show(ui, |ui| self.inputs(ui));
             });
-        if self.computed.as_ref().is_none_or(|(s, _)| *s != self.spec) {
-            self.computed = Some((self.spec, calculate(self.spec)));
+        let parsed = self.input.spec();
+        if self.view == View::Setup || parsed.is_err() {
+            self.playing = false;
+            self.setup(ui, parsed.err());
+            return;
+        }
+        let spec = parsed.unwrap();
+        if self.computed.as_ref().is_none_or(|(s, _)| *s != spec) {
+            self.computed = Some((spec, calculate(spec)));
             self.notice.clear();
         }
-        egui::Panel::bottom("cam_timeline").show(ui, |ui| self.timeline(ui));
+        egui::Panel::bottom("cam_timeline").show(ui, |ui| self.timeline(ui, spec));
         let result = &self.computed.as_ref().unwrap().1;
         let before = self.degrees;
         egui::CentralPanel::default()
@@ -194,18 +237,13 @@ impl Cam {
                 ui.visuals_mut().widgets.noninteractive.fg_stroke.color = INK;
                 if let Err(message) = result {
                     ui.colored_label(RED, *message);
-                    if self.spec.cycle.validate().is_ok() {
-                        diagrams::kinematics(
-                            ui,
-                            self.spec.cycle,
-                            &mut self.degrees,
-                            self.full_turn,
-                        );
+                    if spec.cycle.validate().is_ok() {
+                        diagrams::kinematics(ui, spec.cycle, &mut self.degrees, self.full_turn);
                     }
                     return;
                 }
                 let sol = result.as_ref().unwrap();
-                if let Some(message) = sol.warning(self.spec) {
+                if let Some(message) = sol.warning(spec) {
                     ui.colored_label(RED, message);
                 }
                 if !self.notice.is_empty() {
@@ -213,34 +251,35 @@ impl Cam {
                 }
                 let q = self.degrees.to_radians();
                 match self.view {
+                    View::Setup => unreachable!(),
                     View::Diagrams => {
                         diagrams::overview(
                             ui,
-                            self.spec,
+                            spec,
                             sol,
                             &mut self.degrees,
                             &mut self.full_turn,
                             self.reverse,
                         );
                     }
-                    View::Region => relation::view(ui, self.spec, sol, q, &mut self.domain),
+                    View::Region => relation::view(ui, spec, sol, q, &mut self.domain),
                     View::Profiles => {
-                        profiles::view(ui, self.spec, sol, q, &mut self.construction, self.reverse)
+                        profiles::view(ui, spec, sol, q, &mut self.construction, self.reverse)
                     }
                     View::Pressure => diagrams::pressure(
                         ui,
-                        self.spec,
+                        spec,
                         sol,
                         &mut self.degrees,
                         &mut self.full_turn,
                         self.reverse,
                     ),
-                    View::Formulas => formulas::show(ui, self.spec, sol, q),
+                    View::Formulas => formulas::show(ui, spec, sol, q),
                     View::Table => {
-                        formulas::table(ui, self.spec, sol, &mut self.degrees, &mut self.notice)
+                        formulas::table(ui, spec, sol, &mut self.degrees, &mut self.notice)
                     }
                     View::Sheet => {
-                        sheet4::show(ui, self.spec, sol, &mut self.zoom, &mut self.notice)
+                        sheet4::show(ui, spec, sol, &mut self.sheet_view, &mut self.notice)
                     }
                 }
             });

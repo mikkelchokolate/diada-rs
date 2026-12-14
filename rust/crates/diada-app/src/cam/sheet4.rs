@@ -82,18 +82,30 @@ fn data(s: &mut Sheet, spec: Spec) {
             INK,
         );
     }
-    for (y, leg, law) in [(220., "Удаление", c.up), (248., "Сближение", c.down)] {
-        let k = if law.shape == Shape::Trapezoid {
-            format!("      k = {}", fmt(law.ratio, 5))
-        } else {
-            String::new()
+    for (y, leg, law, returning) in [
+        (220., "Удаление", c.up, false),
+        (248., "Сближение", c.down, true),
+    ] {
+        let k = match law.shape {
+            Shape::Trapezoid => format!("      k = {}", fmt(law.ratio, 5)),
+            Shape::Rectangle => format!(
+                "      {} = {}",
+                if returning { "k₂" } else { "k₁" },
+                fmt((1. - law.split) / law.split, 5)
+            ),
+            _ => String::new(),
         };
         let fractions = if law.shape == Shape::Uniform {
             String::new()
         } else {
             format!(
                 "      разгон {}%      постоянная скорость {}%",
-                num(100. * law.spans().0),
+                num(100.
+                    * if returning {
+                        law.spans().1
+                    } else {
+                        law.spans().0
+                    }),
                 num(100. * law.coast)
             )
         };
@@ -221,15 +233,8 @@ fn draw(s: &mut Sheet, spec: Spec, sol: &Solution) {
     frame(s, rect(60., 15., 2508., 1767.));
     data(s, spec);
     results(s, spec, sol);
-    s.panel(rect(79., 322., 862., 1335.));
+    s.panel(rect(73., 286., 883., 1342.));
     diagrams::plots(s, spec.cycle, None, false);
-    s.text(
-        pos2(88., 298.),
-        Align2::LEFT_CENTER,
-        "Аналоги ускорения и скорости, перемещение точки B",
-        20.,
-        INK,
-    );
     s.panel(rect(69., 1380., 910., 1752.));
     diagrams::pressure_plot(s, spec, sol, None, false);
     s.text(
@@ -239,7 +244,7 @@ fn draw(s: &mut Sheet, spec: Spec, sol: &Solution) {
         20.,
         INK,
     );
-    s.panel(rect(900., 54., 1642., 500.));
+    s.panel(rect(900., 54., 1642., 535.));
     let k = relation::draw(s, spec, sol, None, relation::Domain::Common);
     s.text(
         pos2(911., 37.),
@@ -316,19 +321,58 @@ fn svg(ui: &Ui, spec: Spec, sol: &Solution) -> String {
     output
 }
 
-pub(super) fn show(ui: &mut Ui, spec: Spec, sol: &Solution, zoom: &mut f32, notice: &mut String) {
+#[derive(Clone, Copy)]
+pub(super) struct Viewport {
+    zoom: f32,
+    pan: Vec2,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            zoom: 1.,
+            pan: Vec2::ZERO,
+        }
+    }
+}
+
+impl Viewport {
+    fn zoom_at(&mut self, ratio: f32, anchor: Vec2) {
+        let next = (self.zoom * ratio).clamp(1., 8.);
+        self.pan = anchor + (self.pan - anchor) * (next / self.zoom);
+        self.zoom = next;
+    }
+
+    fn transform(&mut self, screen: Rect) -> TSTransform {
+        let factor =
+            (self.zoom * (screen.width() / SIZE.x).min(screen.height() / SIZE.y)).max(0.01);
+        let size = SIZE * factor;
+        let limit = (size - screen.size()).max(Vec2::ZERO) * 0.5;
+        self.pan = self.pan.clamp(-limit, limit);
+        let origin = screen.center() + self.pan - size * 0.5;
+        TSTransform::new(origin.to_vec2(), factor)
+    }
+}
+
+pub(super) fn show(
+    ui: &mut Ui,
+    spec: Spec,
+    sol: &Solution,
+    view: &mut Viewport,
+    notice: &mut String,
+) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Лист 4   А1").size(18.).strong());
         if ui.button("Вписать").clicked() {
-            *zoom = 1.;
+            *view = Viewport::default();
         }
         if ui.button("−").clicked() {
-            *zoom = (*zoom / 1.5).max(1.);
+            view.zoom_at(1. / 1.5, Vec2::ZERO);
         }
         if ui.button("+").clicked() {
-            *zoom = (*zoom * 1.5).min(8.);
+            view.zoom_at(1.5, Vec2::ZERO);
         }
-        ui.label(format!("{:.0}%", *zoom * 100.));
+        ui.label(format!("{:.0}%", view.zoom * 100.));
         if ui.button("Сохранить SVG…").clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .set_file_name("cam-sheet.svg")
@@ -340,46 +384,149 @@ pub(super) fn show(ui: &mut Ui, spec: Spec, sol: &Solution, zoom: &mut f32, noti
                 Err(error) => format!("Не удалось сохранить чертёж. {error}"),
             };
         }
+        if ui.available_rect_before_wrap().width() > 370. {
+            ui.label(
+                RichText::new("Колесо меняет масштаб. Потяните лист, чтобы сдвинуть.")
+                    .size(13.)
+                    .color(MUTED),
+            );
+        }
     });
     ui.separator();
-    let space = ui.available_size();
-    let factor = (*zoom * (space.x / SIZE.x).min(space.y / SIZE.y)).max(0.01);
-    egui::ScrollArea::both()
-        .id_salt("cam_sheet")
-        .show(ui, |ui| {
-            let size = SIZE * factor;
-            let (target, _) = ui.allocate_exact_size(size.max(space), Sense::hover());
-            let target = Rect::from_center_size(target.center(), size);
-            let transform = TSTransform::new(target.min.to_vec2(), factor);
-            let clip = transform
-                .inverse()
-                .mul_rect(ui.clip_rect().intersect(target));
-            let layer = ui.layer_id();
-            let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
-            let mut sheet = Sheet::new(ui, Rect::from_min_size(Pos2::ZERO, SIZE));
-            sheet.p = egui::Painter::new(ui.ctx().clone(), layer, clip);
-            draw(&mut sheet, spec, sol);
-            ui.ctx().graphics_mut(|g| {
-                let list = g.entry(layer);
-                list.transform_range(start, list.next_idx(), transform);
-            });
-        });
+    let (screen, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    if let Some(cursor) = response.hover_pos() {
+        let delta = ui.input(|s| s.smooth_scroll_delta.y);
+        if delta != 0. {
+            view.zoom_at((delta * 0.003).exp(), cursor - screen.center());
+            ui.ctx().request_repaint();
+        }
+    }
+    if response.double_clicked() {
+        *view = Viewport::default();
+    } else if response.dragged() {
+        view.pan += response.drag_delta();
+    }
+    if view.zoom > 1. {
+        let cursor = if response.dragged() {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        };
+        response.on_hover_and_drag_cursor(cursor);
+    }
+    let transform = view.transform(screen);
+    let clip = transform
+        .inverse()
+        .mul_rect(ui.clip_rect().intersect(screen));
+    let layer = ui.layer_id();
+    let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+    let mut sheet = Sheet::new(ui, Rect::from_min_size(Pos2::ZERO, SIZE));
+    sheet.p = egui::Painter::new(ui.ctx().clone(), layer, clip);
+    draw(&mut sheet, spec, sol);
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(layer);
+        list.transform_range(start, list.next_idx(), transform);
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn cursor_keeps_its_sheet_coordinate_when_zooming_and_panning_stops_at_the_frame() {
+        let mut v = Viewport::default();
+        let r = Rect::from_min_size(pos2(285., 108.), vec2(981., 681.));
+        let cursor = r.center() + vec2(185., -67.);
+        let at = v.transform(r).inverse() * cursor;
+        v.zoom_at(2., cursor - r.center());
+        assert!((v.transform(r) * at).distance(cursor) < 0.001);
+        v.pan = vec2(10000., -3000.);
+        let shown = v
+            .transform(r)
+            .mul_rect(Rect::from_min_size(Pos2::ZERO, SIZE));
+        assert!(
+            (shown.left() - r.left()).abs() < 0.001 && (shown.bottom() - r.bottom()).abs() < 0.001
+        );
+        v.zoom_at(0.01, Vec2::ZERO);
+        v.transform(r);
+        assert!(v.pan.length() < 0.001);
+    }
+
+    #[test]
+    fn sheet_annotations_follow_the_actual_dwell_directions_and_follower() {
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let linear = Condition::example_47v().spec().unwrap();
+            let mut narrow = linear;
+            narrow.cycle.rise = 16.;
+            narrow.cycle.dwell = 92.;
+            narrow.cycle.fall = 7.;
+            let mut short = linear;
+            short.reversible = false;
+            short.clockwise = true;
+            short.cycle.rise = 23.;
+            short.cycle.fall = 48.;
+            short.cycle.dwell = 0.;
+            short.cycle.down.shape = Shape::Sine;
+            short.roller = Roller::Point;
+            let mut full = condition::spec_75v();
+            full.cycle.rise = 120.;
+            full.cycle.dwell = 48.;
+            full.cycle.fall = 192.;
+            full.cycle.up.shape = Shape::Triangle;
+            full.cycle.down.shape = Shape::Cosine;
+            full.roller = Roller::Manual(8.);
+            for spec in [linear, narrow, short, full] {
+                let sol = calculate(spec).unwrap();
+                let output = svg(ui, spec, &sol);
+                assert!(!output.contains("NaN") && !output.contains("inf"));
+                assert!(output.contains(">φ₁осн, рад<"));
+                assert!(!output.contains("−[θ]") && !output.contains("-[θ]"));
+                for label in ["φ₁рев, рад", "θрев, рад"] {
+                    assert_eq!(output.contains(label), spec.reversible, "{label}");
+                }
+                assert_eq!(output.matches(">ω₁осн<").count(), 3);
+                assert_eq!(
+                    output.matches(">ω₁рев<").count(),
+                    if spec.reversible { 3 } else { 0 }
+                );
+                assert_eq!(output.contains(">φдв<"), spec.cycle.dwell > 0.);
+                assert_eq!(output.contains(">B₁₃<"), spec.cycle.dwell > 0.);
+                assert_eq!(output.contains(">КПК<"), sol.roller > 0.);
+            }
+        });
+        frame.textures_delta.clear();
+    }
+
+    #[test]
     fn drawing_and_table_export_both_profiles_in_the_same_units_as_the_screen() {
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let spec = Spec::default();
+            let spec = condition::spec_75v();
             let sol = calculate(spec).unwrap();
             let drawing = svg(ui, spec, &sol);
             let table = formulas::csv(spec, &sol);
             for item in [
                 "841mm",
                 "594mm",
+                "φ₁осн, рад",
+                "φ₁рев, рад",
+                "ω₁осн",
+                "ω₁рев",
+                "φр",
+                "aq₁",
+                "aq₂",
+                "aq₃",
+                "aq₄",
+                "vqmax₁",
+                "vqmax₂",
+                "hB",
+                "B₁₂",
+                "O₂¹²",
+                "B₁В",
+                "O₁В",
+                "K₄л",
+                "φ₂₀",
                 "ЦПК",
                 "КПК",
                 "ОДР III",
@@ -396,6 +543,11 @@ mod tests {
             }
             assert!(!drawing.contains("NaN"));
             assert!(!drawing.contains("inf"));
+            assert!(!drawing.contains("−[θ]") && !drawing.contains(">[−θ]"));
+            assert_eq!(drawing.matches(">φ₁осн, рад</text>").count(), 4);
+            assert_eq!(drawing.matches(">φ₁рев, рад</text>").count(), 1);
+            assert_eq!(drawing.matches(">[θ]</text>").count(), 4);
+            assert!(!drawing.contains(">0,34</text>"));
             assert_eq!(table.lines().count(), 722);
             assert!(table.lines().nth(156).unwrap().starts_with("77,5;"));
             assert!(table.lines().all(|l| l.split(';').count() == 9));
@@ -403,6 +555,15 @@ mod tests {
                 let dir = std::path::Path::new(&dir);
                 std::fs::write(dir.join("cam-75V.svg"), drawing).unwrap();
                 std::fs::write(dir.join("cam-75V.csv"), table).unwrap();
+                Condition::example_75v()
+                    .save(&dir.join("cam-75V.cam"))
+                    .unwrap();
+                let linear = Condition::example_47v();
+                let spec = linear.spec().unwrap();
+                let sol = calculate(spec).unwrap();
+                linear.save(&dir.join("cam-47V.cam")).unwrap();
+                std::fs::write(dir.join("cam-47V.svg"), svg(ui, spec, &sol)).unwrap();
+                std::fs::write(dir.join("cam-47V.csv"), formulas::csv(spec, &sol)).unwrap();
             }
         });
         output.textures_delta.clear();

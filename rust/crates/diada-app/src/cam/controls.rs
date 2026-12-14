@@ -1,21 +1,7 @@
 use super::*;
 use egui::{Align, Button, ComboBox, DragValue, Layout, Slider};
 
-fn number(s: &str) -> Option<f64> {
-    let parse = |part: &str| {
-        part.trim()
-            .replace(',', ".")
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-    };
-    let value = if let Some((a, b)) = s.split_once('/') {
-        parse(a)? / parse(b)?
-    } else {
-        parse(s)?
-    };
-    value.is_finite().then_some(value)
-}
+use super::condition::{LawInput, PhaseInput, Phases, number};
 
 fn numeric(value: &mut f64, speed: f64) -> DragValue<'_> {
     DragValue::new(value)
@@ -44,26 +30,138 @@ fn heading(ui: &mut Ui, title: &str) {
     ui.label(RichText::new(title).color(INK).size(16.).strong());
 }
 
-fn law(ui: &mut Ui, title: &str, l: &mut Law) {
-    ui.push_id(title,|ui|{
+fn entry(ui: &mut Ui, title: &str, value: &mut String) {
+    value_entry(
+        ui,
+        title,
+        value,
+        number,
+        "Можно ввести число с запятой или дробь, например 4/3.",
+    );
+}
+
+fn length_entry(ui: &mut Ui, title: &str, value: &mut String) {
+    value_entry(
+        ui,
+        title,
+        value,
+        condition::length_mm,
+        "Без единицы — мм. Можно ввести 17, 1,7 см или 0,017 м.",
+    );
+}
+
+fn value_entry(
+    ui: &mut Ui,
+    title: &str,
+    value: &mut String,
+    parse: fn(&str) -> Option<f64>,
+    hint: &str,
+) {
+    ui.horizontal(|ui| {
         ui.label(title);
-        ComboBox::from_id_salt("shape").width(ui.available_width())
-            .selected_text(l.shape.name()).show_ui(ui,|ui|{
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let invalid = !value.trim().is_empty() && parse(value).is_none();
+            let text = egui::TextEdit::singleline(value)
+                .desired_width(86.)
+                .hint_text("…")
+                .text_color(if invalid { RED } else { INK });
+            ui.add(text).on_hover_text(hint);
+        });
+    });
+}
+
+fn phases(ui: &mut Ui, p: &mut Phases) {
+    let mut mode = p.mode;
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut mode, PhaseInput::Work, "По φр")
+            .on_hover_text("Известен рабочий угол");
+        ui.selectable_value(&mut mode, PhaseInput::Near, "По φбв")
+            .on_hover_text("Известен ближний выстой");
+        ui.selectable_value(&mut mode, PhaseInput::Separate, "По фазам");
+    });
+    p.switch(mode);
+    match p.mode {
+        PhaseInput::Work => entry(ui, "Рабочий φр, °", &mut p.total),
+        PhaseInput::Near => entry(ui, "Ближний выстой, °", &mut p.total),
+        PhaseInput::Separate => entry(ui, "Удаление φу, °", &mut p.rise),
+    }
+    entry(ui, "Дальний выстой, °", &mut p.far);
+    if mode == PhaseInput::Separate {
+        entry(ui, "Сближение φс, °", &mut p.fall);
+    } else {
+        entry(ui, "Доля удаления", &mut p.share);
+        ui.small("1/2 для равных углов удаления и сближения.");
+    }
+    if let Ok((rise, dwell, fall)) = p.angles() {
+        let work = rise + dwell + fall;
+        ui.colored_label(
+            TEAL,
+            if mode == PhaseInput::Separate {
+                format!("φр = {}°    φбв = {}°", num(work), num(360. - work))
+            } else {
+                format!(
+                    "φу = {}°    φс = {}°    φбв = {}°",
+                    num(rise),
+                    num(fall),
+                    num(360. - work)
+                )
+            },
+        );
+    }
+}
+
+fn law(ui: &mut Ui, title: &str, l: &mut LawInput, returning: bool) {
+    ui.push_id(title, |ui| {
+        if !title.is_empty() {
+            ui.label(title);
+        }
+        ComboBox::from_id_salt("shape")
+            .width(ui.available_width())
+            .selected_text(l.shape.map_or("Выберите закон", Shape::name))
+            .show_ui(ui, |ui| {
                 for shape in Shape::ALL {
-                    ui.selectable_value(&mut l.shape,shape,shape.name());
+                    ui.selectable_value(&mut l.shape, Some(shape), shape.name());
                 }
             });
-        if l.shape==Shape::Uniform {
-            ui.small("Равномерное движение. В начале и конце фазы скорость меняется скачком.");
-            return;
+        let Some(shape) = l.shape else { return };
+        match shape {
+            Shape::Uniform => {
+                ui.small("На границах фазы скорость меняется скачком.");
+                return;
+            }
+            Shape::Trapezoid => entry(ui, "k = aq₂ / aq₁", &mut l.ratio),
+            Shape::Rectangle => {
+                entry(
+                    ui,
+                    if returning {
+                        "k₂ = aq₄ / aq₃"
+                    } else {
+                        "k₁ = aq₁ / aq₂"
+                    },
+                    &mut l.ratio,
+                );
+            }
+            _ => {}
         }
-        if l.shape==Shape::Trapezoid {
-            field(ui,"k = aq₂ / aq₁",&mut l.ratio,0.01);
-        }
-        egui::CollapsingHeader::new("Разгон и торможение").show(ui,|ui|{
-            field(ui,"Доля разгона",&mut l.split,0.005);
-            field(ui,"Постоянная v",&mut l.coast,0.005);
-            ui.small("Доля разгона отсчитывается без участка постоянной скорости. Обе величины задаются в долях единицы.");
+        egui::CollapsingHeader::new("Разгон и торможение").show(ui, |ui| {
+            if shape == Shape::Rectangle {
+                if let Ok(law) = l.law() {
+                    ui.label(format!("Доля 1 / (1 + k) = {}", fmt(law.split, 5)));
+                }
+            } else {
+                field(
+                    ui,
+                    if returning {
+                        "Доля торможения"
+                    } else {
+                        "Доля разгона"
+                    },
+                    &mut l.split,
+                    0.005,
+                );
+            }
+            field(ui, "Постоянная v", &mut l.coast, 0.005);
+            ui.small("Участок постоянной скорости занимает от 0 до 0,95 фазы. Доля разгона или торможения задаётся от 0,01 до 0,99 оставшегося времени.");
         });
     });
 }
@@ -98,7 +196,8 @@ impl Cam {
     pub(super) fn tabs(&mut self, ui: &mut Ui) {
         ui.add_space(4.);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().button_padding = vec2(8., 6.);
+            ui.spacing_mut().button_padding =
+                vec2(if ui.available_width() < 920. { 4. } else { 8. }, 6.);
             if ui
                 .button("‹ Назад")
                 .on_hover_text("Вернуться к механизму (Esc)")
@@ -107,7 +206,7 @@ impl Cam {
                 self.close();
                 ui.ctx().request_repaint();
             }
-            if ui.available_width() > 955. {
+            if ui.available_width() > 1025. {
                 ui.label(
                     RichText::new("Кулачковый механизм")
                         .color(TEAL)
@@ -116,7 +215,10 @@ impl Cam {
                 );
             }
             ui.separator();
+            let ready = self.input.spec().is_ok();
+            let selected = if ready { self.view } else { View::Setup };
             for (v, title) in [
+                (View::Setup, "Условие"),
                 (View::Diagrams, "Диаграммы"),
                 (View::Region, "ОДР и размеры"),
                 (View::Profiles, "Профили"),
@@ -125,147 +227,185 @@ impl Cam {
                 (View::Table, "Таблица"),
                 (View::Sheet, "Лист 4"),
             ] {
-                ui.selectable_value(&mut self.view, v, title);
+                if ui
+                    .add_enabled(
+                        ready || v == View::Setup,
+                        Button::selectable(selected == v, title),
+                    )
+                    .on_disabled_hover_text("Сначала заполните условие.")
+                    .clicked()
+                {
+                    self.view = v;
+                }
             }
         });
         ui.add_space(4.);
     }
 
-    pub(super) fn inputs(&mut self, ui: &mut Ui) {
-        ui.spacing_mut().item_spacing = vec2(6., 4.);
-        ui.add_space(5.);
+    fn input_actions(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Исходные данные")
-                    .size(17.)
-                    .strong()
-                    .color(INK),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .button("75В")
-                    .on_hover_text("Восстановить пример 75В")
-                    .clicked()
-                {
-                    self.spec = Spec::default();
-                    self.equal_phases = true;
-                    self.same_law = true;
-                    self.degrees = 0.;
-                    self.playing = false;
-                    self.reverse = false;
-                    self.domain = relation::Domain::Common;
+            if ui
+                .button("Новое")
+                .on_hover_text("Ввести новое условие")
+                .clicked()
+            {
+                self.replace_input(Condition::default(), View::Setup);
+            }
+            ui.menu_button("Примеры", |ui| {
+                for (title, input) in [
+                    ("47В   Поступательный толкатель", Condition::example_47v()),
+                    ("75В   Коромысло", Condition::example_75v()),
+                ] {
+                    if ui.button(title).clicked() {
+                        self.replace_input(input, View::Diagrams);
+                        ui.close();
+                    }
                 }
             });
+            ui.menu_button("Файл", |ui| {
+                let dialog =
+                    || rfd::FileDialog::new().add_filter("Условие кулачкового механизма", &["cam"]);
+                if ui.button("Открыть условие…").clicked() {
+                    ui.close();
+                    if let Some(path) = dialog().pick_file() {
+                        match Condition::load(&path) {
+                            Ok(input) => self.replace_input(input, View::Setup),
+                            Err(e) => self.notice = e,
+                        }
+                    }
+                }
+                if ui.button("Сохранить условие…").clicked() {
+                    ui.close();
+                    if let Some(path) = dialog().set_file_name("Кулачок.cam").save_file() {
+                        self.notice = self.input.save(&path).map_or_else(
+                            |e| e,
+                            |()| format!("Условие сохранено в {}", path.display()),
+                        );
+                    }
+                }
+            });
+            if self.previous.is_some()
+                && ui
+                    .button("Вернуть")
+                    .on_hover_text("Вернуть предыдущее условие")
+                    .clicked()
+            {
+                let input = self.previous.take().unwrap();
+                self.replace_input(input, View::Setup);
+            }
         });
-        let s = &mut self.spec;
-        let mut rocker = matches!(s.follower, Follower::Rocker { .. });
+    }
+
+    pub(super) fn inputs(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing = vec2(5., 4.);
+        ui.add_space(4.);
+        self.input_actions(ui);
+        ui.separator();
+        let s = &mut self.input;
+        let mut rocker = s.rocker;
         ui.horizontal(|ui| {
-            if ui
-                .selectable_value(&mut rocker, false, "I  Поступательный")
-                .changed()
-            {
-                s.follower = Follower::Translating { offset: Some(0.) };
-                s.manual = None;
-            }
-            if ui
-                .selectable_value(&mut rocker, true, "II  Качающийся")
-                .changed()
-            {
-                s.follower = Follower::Rocker { arm: 100. };
-                s.manual = None;
-            }
+            ui.selectable_value(&mut rocker, false, "I  Поступательный");
+            ui.selectable_value(&mut rocker, true, "II  Качающийся");
         });
-        field(ui, "Ход hB, мм", &mut s.cycle.lift, 0.1);
-        match &mut s.follower {
-            Follower::Rocker { arm } => {
-                field(ui, "Коромысло lт, мм", arm, 0.5);
-            }
-            Follower::Translating { offset } if s.manual.is_none() => {
-                let mut auto = offset.is_none();
-                if ui.checkbox(&mut auto, "Подобрать смещение e").changed() {
-                    *offset = if auto { None } else { Some(0.) };
-                }
-                if let Some(e) = offset {
-                    field(ui, "Смещение e, мм", e, 0.1);
-                }
-            }
-            _ => {}
+        s.set_rocker(rocker);
+        if rocker {
+            length_entry(ui, "Коромысло lт, мм", &mut s.arm);
+            let mut swing = s.swing;
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut swing, false, "Ход по дуге");
+                ui.selectable_value(&mut swing, true, "Угол качания");
+            });
+            s.set_swing(swing);
         }
-        field(ui, "Частота n, об/мин", &mut s.cycle.rpm, 1.);
-        field(ui, "Допустимый [θ], °", &mut s.limit, 0.1);
+        if rocker && s.swing {
+            entry(ui, "Угол Δφ₂, °", &mut s.lift);
+        } else {
+            length_entry(ui, "Ход hB, мм", &mut s.lift);
+        }
+        if !rocker && s.manual.is_none() {
+            ui.checkbox(&mut s.auto_offset, "Подобрать смещение e");
+            if !s.auto_offset {
+                length_entry(ui, "Смещение e, мм", &mut s.offset);
+            }
+        }
+        ui.horizontal(|ui| {
+            let mut omega = s.omega;
+            ui.selectable_value(&mut omega, false, "n, об/мин");
+            ui.selectable_value(&mut omega, true, "ω₁, рад/с");
+            s.set_omega(omega);
+        });
+        entry(
+            ui,
+            if s.omega {
+                "Скорость ω₁, рад/с"
+            } else {
+                "Частота n, об/мин"
+            },
+            &mut s.speed,
+        );
+        entry(ui, "Допустимый [θ], °", &mut s.limit);
         ui.horizontal(|ui| {
             ui.selectable_value(&mut s.clockwise, false, "Против часовой");
             ui.selectable_value(&mut s.clockwise, true, "По часовой");
         });
-        if ui.checkbox(&mut s.reversible,"Реверсивный механизм")
-            .on_hover_text("Проверять угол давления на удалении и сближении. Без реверса ограничение действует только на удалении.").changed() {
-            self.reverse=false;
+        if ui
+            .checkbox(&mut s.reversible, "Реверсивный механизм")
+            .on_hover_text(
+                "С реверсом угол давления проверяется на удалении и сближении. Без реверса — только на удалении.",
+            )
+            .changed()
+        {
+            self.reverse = false;
         }
         heading(ui, "Фазовые углы");
-        let c = &mut s.cycle;
-        let mut work = c.rise + c.dwell + c.fall;
-        if field(ui, "Рабочий φр, °", &mut work, 0.5) {
-            let frac = if self.equal_phases || c.rise + c.fall <= 0. {
-                0.5
-            } else {
-                c.rise / (c.rise + c.fall)
-            };
-            c.rise = (work - c.dwell) * frac;
-            c.fall = work - c.dwell - c.rise;
-        }
-        if ui
-            .checkbox(&mut self.equal_phases, "Удаление = сближение")
-            .changed()
-            && self.equal_phases
-        {
-            c.rise = (c.rise + c.fall) / 2.;
-            c.fall = c.rise;
-        }
-        field(ui, "Удаление φу, °", &mut c.rise, 0.5);
-        field(ui, "Дальний выстой, °", &mut c.dwell, 0.5);
-        if self.equal_phases {
-            c.fall = c.rise;
-        } else {
-            field(ui, "Сближение φс, °", &mut c.fall, 0.5);
-        }
-        ui.small(format!(
-            "φс = {}°     Ближний выстой {}°",
-            num(c.fall),
-            num(360. - c.work().to_degrees())
-        ));
+        phases(ui, &mut s.phases);
         heading(ui, "Закон движения");
-        ui.checkbox(&mut self.same_law, "Одинаковый на обеих фазах");
-        law(
-            ui,
-            if self.same_law {
-                "Удаление и сближение"
-            } else {
-                "Удаление"
-            },
-            &mut c.up,
-        );
-        if self.same_law {
-            c.down = c.up;
-        } else {
-            law(ui, "Сближение", &mut c.down);
+        let mut same = s.down.is_none();
+        if ui
+            .checkbox(&mut same, "Одинаковый на обеих фазах")
+            .changed()
+        {
+            s.down = (!same).then(|| s.up.clone());
+            self.edit_return = !same;
+        }
+        law(ui, if same { "" } else { "Удаление" }, &mut s.up, false);
+        if let Some(down) = &mut s.down {
+            law(ui, "Сближение", down, true);
         }
         heading(ui, "Основные размеры");
-        let solution = self.computed.as_ref().and_then(|(_, v)| v.as_ref().ok());
+        let solution = self
+            .computed
+            .as_ref()
+            .filter(|(spec, _)| s.spec().ok() == Some(*spec))
+            .and_then(|(_, v)| v.as_ref().ok());
         let mut auto = s.manual.is_none();
         if ui
             .checkbox(&mut auto, "Подобрать размеры по Ra40")
             .changed()
         {
-            s.manual = if auto {
-                None
+            if auto {
+                if !rocker && let Some((axis, _)) = &s.manual {
+                    s.offset.clone_from(axis);
+                }
+                s.manual = None;
             } else {
-                Some(solution.map_or((if rocker { 125. } else { 0. }, 60.), |v| {
-                    (v.layout.axis(), v.layout.r0)
-                }))
-            };
+                s.manual = Some(solution.map_or_else(
+                    || {
+                        (
+                            if rocker {
+                                String::new()
+                            } else {
+                                s.offset.clone()
+                            },
+                            String::new(),
+                        )
+                    },
+                    |v| (fmt(v.layout.axis(), 12), fmt(v.layout.r0, 12)),
+                ));
+            }
         }
         if let Some((axis, r)) = &mut s.manual {
-            field(
+            length_entry(
                 ui,
                 if rocker {
                     "Межосевое aw, мм"
@@ -273,9 +413,8 @@ impl Cam {
                     "Смещение e, мм"
                 },
                 axis,
-                0.5,
             );
-            field(ui, "Шайба r₀, мм", r, 0.5);
+            length_entry(ui, "Шайба r₀, мм", r);
         }
         ComboBox::from_id_salt("roller")
             .width(ui.available_width())
@@ -294,8 +433,9 @@ impl Cam {
                         "Задать радиус ролика",
                     )
                     .clicked()
+                    && !matches!(s.roller, Roller::Manual(_))
                 {
-                    s.roller = Roller::Manual(solution.map_or(16., |v| v.roller.max(1.)));
+                    s.roller = Roller::Manual(solution.map_or(0., |v| v.roller));
                 }
                 ui.selectable_value(&mut s.roller, Roller::Point, "Острый толкатель");
             });
@@ -305,11 +445,8 @@ impl Cam {
         ui.add_space(7.);
     }
 
-    pub(super) fn timeline(&mut self, ui: &mut Ui) {
-        let c = self.spec.cycle;
-        if c.validate().is_err() {
-            self.playing = false;
-        }
+    pub(super) fn timeline(&mut self, ui: &mut Ui, spec: Spec) {
+        let c = spec.cycle;
         if self.playing {
             let dt = ui.input(|i| i.stable_dt) as f64;
             let rate = if self.real_time { 6. * c.rpm } else { 45. };
@@ -373,7 +510,7 @@ impl Cam {
                     "С заданной частотой n. Для просмотра по умолчанию 8 секунд на оборот.",
                 );
                 if ui.add_enabled(
-                    self.spec.reversible,
+                    spec.reversible,
                     egui::Checkbox::new(&mut self.reverse, "Реверс"),
                 ).on_hover_text("Проиграть тот же профиль в обратном направлении. Значение φ₁ на ползунке убывает.").changed() && self.reverse && self.degrees==0. && c.validate().is_ok() {
                     self.degrees=c.work().to_degrees();

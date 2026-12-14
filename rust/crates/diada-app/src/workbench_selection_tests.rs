@@ -1628,6 +1628,46 @@ fn clearing_manual_selection_preserves_the_required_draft_question_and_answers()
 }
 
 #[test]
+fn cam_law_and_inputs_work_without_opening_a_sample() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    ctx.global_style_mut(|s| s.animation_time = 0.);
+    paint(&ctx, &mut app, vec![]);
+    let start = paint(&ctx, &mut app, vec![]);
+    let mut frame = click(&ctx, &mut app, text_center(&start, "Кулачок"));
+    text_center(&frame, "Введите ход толкателя.");
+    assert!(
+        !frame.shapes.iter().any(
+            |item| matches!(&item.shape,egui::Shape::Text(t) if t.galley.text().contains("75В"))
+        )
+    );
+    frame = click(&ctx, &mut app, text_center(&frame, "Синусоидальный"));
+    for (label, input) in [
+        ("Ход hB, мм", "0,021 м"),
+        ("Частота n, об/мин", "300"),
+        ("Допустимый [θ], °", "32"),
+        ("Рабочий φр, °", "190"),
+    ] {
+        let y = text_center(&frame, label).y;
+        click(&ctx, &mut app, egui::pos2(224., y));
+        paint(&ctx, &mut app, vec![egui::Event::Text(input.into())]);
+        frame = paint(&ctx, &mut app, vec![]);
+    }
+    text_center(&frame, "hB = 21 мм     φр = 190°     ω₁ = 31,42 рад/с");
+    frame = click(&ctx, &mut app, text_center(&frame, "Рассчитать"));
+    text_center(&frame, "Кинематические диаграммы");
+    frame = click(&ctx, &mut app, text_center(&frame, "‹ Назад"));
+    frame = click(&ctx, &mut app, text_center(&frame, "Кулачок"));
+    text_center(&frame, "0,021 м");
+    text_center(&frame, "Кинематические диаграммы");
+    frame = click(&ctx, &mut app, text_center(&frame, "Новое"));
+    text_center(&frame, "Своё условие");
+    text_center(&frame, "Введите ход толкателя.");
+    frame = click(&ctx, &mut app, text_center(&frame, "Вернуть"));
+    text_center(&frame, "0,021 м");
+}
+
+#[test]
 fn cam_workflow_preserves_the_open_sketch_and_its_dirty_flag() {
     let ctx = egui::Context::default();
     let mut app = loaded(&ctx);
@@ -1647,6 +1687,9 @@ fn cam_workflow_preserves_the_open_sketch_and_its_dirty_flag() {
     let start = paint(&ctx, &mut app, vec![]);
     let mut frame = click(&ctx, &mut app, text_center(&start, "Кулачок"));
     assert!(app.cam.is_open() && !app.gearbox.is_open());
+    text_center(&frame, "Своё условие");
+    frame = click(&ctx, &mut app, text_center(&frame, "Примеры"));
+    frame = click(&ctx, &mut app, text_center(&frame, "75В   Коромысло"));
     for (tab, label) in [
         ("ОДР и размеры", "ОДР III"),
         ("I  Против часовой", "ОДР I"),
@@ -1681,6 +1724,33 @@ fn cam_workflow_preserves_the_open_sketch_and_its_dirty_flag() {
             .mechanism,
         original
     );
+}
+
+#[test]
+fn cam_sheet_wheel_zoom_is_confined_to_the_drawing() {
+    let ctx = egui::Context::default();
+    let mut app = loaded(&ctx);
+    app.cam.select_capture("cam-sheet", 0, &ctx);
+    paint(&ctx, &mut app, vec![]);
+    let scroll = |point| {
+        vec![
+            egui::Event::PointerMoved(point),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., 6.),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    paint(&ctx, &mut app, scroll(egui::pos2(113., 305.)));
+    let frame = paint(&ctx, &mut app, vec![]);
+    text_center(&frame, "100%");
+    paint(&ctx, &mut app, scroll(egui::pos2(630., 405.)));
+    let frame = paint(&ctx, &mut app, vec![]);
+    text_center(&frame, "102%");
+    let frame = click(&ctx, &mut app, text_center(&frame, "Вписать"));
+    text_center(&frame, "100%");
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use super::sheet::{Scale, Sheet};
+use super::sheet::{Scale, Sheet, graduation, tick_label};
 use super::synthesis::{Boundary, Region};
 use super::*;
 use egui::{Pos2, Rect, Vec2};
@@ -127,8 +127,8 @@ fn family(s: &mut Sheet, map: &Scale, spec: Spec, apex: Point, edge: Boundary, s
         }
         let from = map.map(b.d);
         let v = direction(b);
-        let end = from + v * (a - from).dot(v) * 0.76;
-        let stroke = Stroke::new(1., Color32::from_rgb(158, 161, 178));
+        let end = from + v * (a - from).dot(v);
+        let stroke = Stroke::new(1.05, Color32::from_rgb(120, 139, 158));
         clipped(s, from, end, stroke);
         clipped(s, from, from + v * label_r * 0.78, stroke);
         s.dot(from, 1.9, MUTED);
@@ -143,7 +143,7 @@ fn family(s: &mut Sheet, map: &Scale, spec: Spec, apex: Point, edge: Boundary, s
         Stroke::new(1., MUTED),
         true,
     );
-    s.arc(d, label_r, up, theta, Stroke::new(1.1, INK), false);
+    s.arc_dimension(d, label_r, up, theta, Stroke::new(1.1, INK), true);
     s.dot(d, 3., hue);
     s.note(d, (dir + top).normalized() * (label_r + 14.), "[θ]", INK);
     s.note(
@@ -215,7 +215,7 @@ fn dimensions(
         } else {
             -region.apex.angle()
         };
-        s.arc(g, r, 0., -phi, Stroke::new(1.1, MUTED), false);
+        s.arc_dimension(g, r, 0., -phi, Stroke::new(1.1, MUTED), true);
         s.note(g, Vec2::angled(phi as f32 * 0.5) * (r + 14.), "φ₂₀", MUTED);
     } else {
         let base = pos2(start.x, o.y);
@@ -235,48 +235,47 @@ fn dimensions(
     s.note(start, vec2(-12., 15.), "B₀", INK);
 }
 
-fn graduation(spacing: f32, k: f32) -> f64 {
-    let target = (spacing / k) as f64;
-    let ten = 10_f64.powf(target.log10().floor());
-    [1., 2., 5., 10.]
-        .into_iter()
-        .map(|n| n * ten)
-        .find(|&n| n >= target)
-        .unwrap_or(10. * ten)
+fn grid_span(x: f64, step: f64) -> f64 {
+    ((x / step - 1e-10).ceil().max(1.)) * step
 }
 
-fn axes(s: &mut Sheet, map: &Scale, spec: Spec, domain: Domain) {
+fn axes(s: &mut Sheet, map: &Scale, spec: Spec, domain: Domain, spacing: f64, velocity_step: f64) {
     let c = spec.cycle;
     let f = spec.follower;
     let start = map.map(f.b(0.));
-    let end = map.map(f.b(c.lift));
-    let dir = Vec2::angled(-(f.swing(c.lift) + FRAC_PI_2) as f32);
-    let arrow = end + dir * 24.;
+    let graduated = s.rect.height() >= 350. && s.rect.width() >= 430.;
+    let extent = if graduated {
+        grid_span(c.lift, spacing)
+    } else {
+        c.lift
+    };
+    let extent = if extent >= c.lift
+        && f.swing(extent) < std::f64::consts::PI
+        && s.rect.shrink(27.).contains(map.map(f.b(extent)))
+    {
+        extent
+    } else {
+        c.lift
+    };
+    let end = map.map(f.b(extent));
+    let dir = Vec2::angled(-(f.swing(extent) + FRAC_PI_2) as f32);
+    let arrow = end + dir * 23.;
+    let grid = Stroke::new(
+        if s.paper { 1.05 } else { 0.85 },
+        Color32::from_rgb(157, 183, 205),
+    );
+    let tick = Stroke::new(1.05, BLUE);
     s.path(
         (0..=80)
-            .map(|i| map.map(f.b(c.lift * i as f64 / 80.)))
+            .map(|i| map.map(f.b(extent * i as f64 / 80.)))
             .collect(),
         Stroke::new(1.6, BLUE),
         false,
     );
     s.arrow(end, arrow, Stroke::new(1.5, BLUE));
     s.note(arrow, vec2(16., -9.), "SB, м", BLUE);
-    let grid = Stroke::new(0.7, Color32::from_rgb(203, 219, 232));
-    let tick = Stroke::new(1., BLUE);
-    let graduated = s.rect.height() >= 350. && s.rect.width() >= 430.;
-    if graduated {
-        let step = graduation(25., map.k);
-        for i in 1..=12 {
-            let v = step * i as f64;
-            if v > c.lift + 1e-8 {
-                break;
-            }
-            let b = map.map(f.b(v));
-            let radial = Vec2::angled(-f.swing(v) as f32);
-            s.line(b - radial * 3., b + radial * 3., tick);
-            s.note(b, radial * 21., fmt(v / 1000., 5), MUTED);
-        }
-    }
+    s.note(start, vec2(0., 13.), "0", MUTED);
+    let mut width = [0.; 2];
     for returning in [false, true] {
         if !domain.includes(spec, returning) {
             continue;
@@ -288,17 +287,20 @@ fn axes(s: &mut Sheet, map: &Scale, spec: Spec, domain: Domain) {
             start.x - s.rect.left()
         };
         let law = if returning { c.down } else { c.up };
-        let peak = (c.branch(returning, law.spans().0).1.v.abs() as f32 * map.k).max(10.);
-        let width = (edge - 12.).min(if sign < 0. && matches!(f, Follower::Rocker { .. }) {
-            (start.x - map.origin.x + 36.).max(peak + 24.)
+        let peak = c.branch(returning, law.spans().0).1.v.abs();
+        let ticks = (grid_span(peak, velocity_step) / velocity_step).round() as usize;
+        let last = (ticks as f64 * velocity_step) as f32 * map.k;
+        let reach = if sign < 0. && matches!(f, Follower::Rocker { .. }) {
+            (start.x - map.origin.x + 36.).max(last + 29.)
         } else {
-            peak + 40.
-        });
-        if width < 24. {
+            last + 32.
+        }
+        .min(edge - 10.);
+        if reach < 22. {
             continue;
         }
-        let axis_end = start + vec2(sign * width, 0.);
-        s.arrow(start, axis_end, Stroke::new(1.05, BLUE));
+        let tip = start + vec2(sign * reach, 0.);
+        s.arrow(start, tip, Stroke::new(1.1, BLUE));
         let label = if !spec.reversible {
             "vqB, м"
         } else if returning {
@@ -306,28 +308,63 @@ fn axes(s: &mut Sheet, map: &Scale, spec: Spec, domain: Domain) {
         } else {
             "vqB осн, м"
         };
-        s.note(axis_end, vec2(-sign * 12., -18.), label, BLUE);
+        s.note(tip, vec2(-sign * 12., -18.), label, BLUE);
         if !graduated {
             continue;
         }
-        let step = graduation(51., map.k);
-        for i in 1..=12 {
-            let value = i as f64 * step;
+        let direction = (sign > 0.) as usize;
+        width[direction] = sign * last.min(reach - 9.);
+        for i in 1..=ticks {
+            let value = i as f64 * velocity_step;
             let x = value as f32 * map.k;
-            if x > peak + 4. || x > width - 12. {
+            if x > reach - 9. {
                 break;
             }
-            let at = start + vec2(sign * x, 0.);
-            if let Follower::Rocker { arm } = f {
-                let r = (arm as f32 * map.k + sign * x).max(0.);
-                if r > 2. {
-                    s.arc(map.origin, r, 0., f.swing(c.lift), grid, false);
-                }
+            let point = start + vec2(sign * x, 0.);
+            let gridline: Vec<_> = (0..=48)
+                .map(|j| {
+                    let s_b = extent * j as f64 / 48.;
+                    map.map(f.b(s_b) + unit(f.swing(s_b)) * (sign as f64 * value))
+                })
+                .collect();
+            s.path(gridline, grid, false);
+            s.line(point, point + vec2(0., 5.), tick);
+            s.note(
+                point,
+                vec2(0., 15.),
+                tick_label(velocity_step / 1000., i as isize),
+                MUTED,
+            );
+        }
+        let above = end + Vec2::angled(-f.swing(extent) as f32) * width[direction] * 0.73;
+        let x = (above.x + sign * 14.).clamp(s.rect.left() + 40., s.rect.right() - 40.);
+        let y = (above.y - 36.).max(s.rect.top() + 19.);
+        s.rotation_label(
+            pos2(x, y),
+            spec.clockwise != returning,
+            if returning {
+                "ω₁рев"
             } else {
-                s.line(at, pos2(at.x, end.y), grid);
+                "ω₁осн"
+            },
+        );
+    }
+    if graduated {
+        for i in 1..=(extent / spacing + 1e-9).floor() as usize {
+            let v = spacing * i as f64;
+            let b = map.map(f.b(v));
+            let radial = Vec2::angled(-f.swing(v) as f32);
+            for x in width {
+                clipped(s, b, b + radial * x, grid);
             }
-            s.line(at, at + vec2(0., 5.), tick);
-            s.note(at, vec2(0., 14.), fmt(value / 1000., 5), MUTED);
+            s.line(b - radial * 3., b + radial * 3., tick);
+            let edge = b + radial * width[1];
+            s.note(
+                edge,
+                radial * 22.,
+                tick_label(spacing / 1000., i as isize),
+                MUTED,
+            );
         }
     }
 }
@@ -398,7 +435,31 @@ pub(super) fn draw(
         s.rect.min + vec2(60., 60.),
         s.rect.max - vec2(53., (h * 0.19).clamp(54., 115.)),
     );
-    let map = Scale::fit(rect, dots, s.paper.then_some(3.));
+    let maximum = s.paper.then_some(3.);
+    let mut map = Scale::fit(rect, dots.iter().copied(), maximum);
+    let spacing = graduation(25. / f64::from(map.k));
+    let velocity_step = graduation(51. / f64::from(map.k));
+    if h >= 350. && w >= 430. {
+        let extent = grid_span(c.lift, spacing);
+        for (returning, leg) in &legs {
+            let sign = if *returning {
+                spec.sign()
+            } else {
+                -spec.sign()
+            };
+            let peak = leg.iter().map(|(_, m)| m.v.abs()).fold(0., f64::max);
+            let reach = sign * grid_span(peak, velocity_step);
+            for i in 0..=48 {
+                let height = extent * i as f64 / 48.;
+                dots.push(f.b(height) + unit(f.swing(height)) * reach);
+            }
+        }
+        let reserved = Rect::from_min_max(
+            s.rect.min + vec2(54., 37.),
+            s.rect.max - vec2(44., (h * 0.15).clamp(50., 96.)),
+        );
+        map = Scale::fit(reserved, dots, maximum);
+    }
     let p = |v: Point| map.map(v);
     let a = p(region.apex);
     let cw = if spec.reversible {
@@ -432,7 +493,7 @@ pub(super) fn draw(
         ("O I", "ОДР I", blue)
     };
     shade(s, &map, region, tint, true);
-    axes(s, &map, spec, domain);
+    axes(s, &map, spec, domain, spacing, velocity_step);
     for (returning, leg) in legs {
         traces(s, &map, spec, returning, &leg);
     }

@@ -358,6 +358,67 @@ fn trapezoid(ui: &mut Ui, law: Law, u: f64, span: f64, h: f64, m: Motion) {
     );
 }
 
+fn rectangular_law(ui: &mut Ui, c: Cycle, law: Law, returning: bool) {
+    let (phase, k, first, second, span) = if returning {
+        ("φс", "k₂", "aq₄", "aq₃", c.fall)
+    } else {
+        ("φу", "k₁", "aq₁", "aq₂", c.rise)
+    };
+    let ratio = (1. - law.split) / law.split;
+    let (p, b) = law.spans();
+    let duration = span.to_radians();
+    let h = c.lift / 1000.;
+    let peak = 2. * h / (duration * (1. + law.coast));
+    let cut = p * span;
+    equation(
+        ui,
+        &format!("{k} = {first} / {second},   {phase}* = {phase} (1 − c) / (1 + {k})"),
+        format!(
+            "{phase}* = {}° × (1 − {}) / (1 + {}) = {}°",
+            num(span),
+            n(law.coast),
+            n(ratio),
+            n(cut)
+        ),
+    );
+    if returning {
+        equation(
+            ui,
+            "φ₁* = φр − φс*",
+            format!(
+                "φ₁* = {}° − {}° = {}°",
+                num(c.work().to_degrees()),
+                n(cut),
+                n(c.work().to_degrees() - cut)
+            ),
+        );
+    }
+    equation(
+        ui,
+        &format!("|vqmax| = 2 hB / ({phase} (1 + c))"),
+        format!(
+            "|vqmax| = 2 × {} / ({} × (1 + {})) = {} м",
+            n(h),
+            n(duration),
+            n(law.coast),
+            n(peak)
+        ),
+    );
+    equation(
+        ui,
+        &format!("{first} = |vqmax| / {phase}*,   {second} = {first} / {k}"),
+        format!(
+            "{first} = {} / {} = {} м     {second} = {} / {} = {} м",
+            n(peak),
+            n(p * duration),
+            n(peak / (p * duration)),
+            n(peak / (p * duration)),
+            n(ratio),
+            n(peak / (b * duration))
+        ),
+    );
+}
+
 fn kinematics(ui: &mut Ui, c: Cycle, q: f64) {
     let m = c.at(q);
     title(ui, "I. Кинематические диаграммы");
@@ -403,6 +464,12 @@ fn kinematics(ui: &mut Ui, c: Cycle, q: f64) {
                 "u = φ₁ / φу",
                 format!("u = {} / {} = {}", n(q), n(d), n(u)),
             );
+        }
+        if law.shape == Shape::Rectangle {
+            ui.label(
+                "c — доля фазы с постоянной скоростью. Ускорения в отношении k берутся по модулю.",
+            );
+            rectangular_law(ui, c, law, span < 0.);
         }
         if law.shape == Shape::Trapezoid && law.split == 0.5 && law.coast == 0. {
             trapezoid(ui, law, u, span, h, m);
@@ -1055,7 +1122,7 @@ mod tests {
     use super::*;
     #[test]
     fn csv_uses_the_same_phase_boundary_as_the_visible_row() {
-        let mut spec = Spec::default();
+        let mut spec = condition::spec_75v();
         spec.cycle.rise = 96.;
         spec.cycle.fall = 96.;
         let sol = calculate(spec).unwrap();

@@ -1,27 +1,13 @@
+mod axes;
+mod kinematic;
 use super::sheet::Sheet;
 use super::*;
-use egui::{Pos2, Rect, Sense};
+use axes::Scale;
+use egui::{Rect, Sense};
+pub(super) use kinematic::plots;
 use std::f64::consts::TAU;
 
 const GRID: Color32 = Color32::from_rgb(225, 232, 237);
-
-fn axis_label(s: &mut Sheet, p: Pos2, symbol: &str, index: &str, c: Color32) {
-    let a = s.text(p, Align2::LEFT_CENTER, symbol, 17., c);
-    let b = s.text(
-        a.right_center() + vec2(0., 4.),
-        Align2::LEFT_CENTER,
-        index,
-        11.,
-        c,
-    );
-    s.text(
-        pos2(b.right() + 1., p.y),
-        Align2::LEFT_CENTER,
-        ", м",
-        13.,
-        c,
-    );
-}
 
 fn end(c: Cycle, full: bool) -> f64 {
     if full { TAU } else { c.work() }
@@ -36,177 +22,6 @@ fn pick(ui: &mut Ui, r: Rect, span: f64, degrees: &mut f64) {
     {
         *degrees = span.to_degrees() * ((p.x - r.left()) / r.width()).clamp(0., 1.) as f64;
     }
-}
-
-fn phase_marks(sheet: &mut Sheet, r: Rect, c: Cycle, x: impl Fn(f64) -> f32, span: f64) {
-    let y = r.top() - 15.;
-    let limits = [
-        0.,
-        c.rise.to_radians(),
-        (c.rise + c.dwell).to_radians(),
-        c.work(),
-        TAU,
-    ];
-    for (i, pair) in limits.windows(2).enumerate() {
-        let (a, b) = (pair[0], pair[1]);
-        if b > span + 1e-10 || b - a < 1e-10 {
-            continue;
-        }
-        let w = x(b) - x(a);
-        let at = pos2((x(a) + x(b)) * 0.5, y);
-        let name = ["φу", "φдв", "φс", "φбв"][i];
-        let value = if w > 104. {
-            format!("{name} = {}°", num((b - a).to_degrees()))
-        } else {
-            name.to_string()
-        };
-        if w > 40. {
-            sheet.text(at, Align2::CENTER_CENTER, value, 13., MUTED);
-        }
-        let s = Stroke::new(0.9, LIGHT);
-        sheet.line(pos2(x(a), y - 6.), pos2(x(a), r.bottom()), s);
-        sheet.line(pos2(x(b), y - 6.), pos2(x(b), r.bottom()), s);
-    }
-}
-
-fn radians(s: &mut Sheet, r: Rect, span: f64, reverse: bool) {
-    let steps = if r.width() > 520. { 8 } else { 4 };
-    let axis = if reverse { r.top() } else { r.bottom() };
-    let dir = if reverse { -1. } else { 1. };
-    for i in 0..=steps {
-        let k = i as f64 / steps as f64;
-        let x = r.left() + k as f32 * r.width();
-        let p = pos2(x, axis);
-        s.line(p, p + vec2(0., dir * 4.), Stroke::new(1., MUTED));
-        s.text(
-            p + vec2(0., dir * 14.),
-            Align2::CENTER_CENTER,
-            num(if reverse { span * (1. - k) } else { span * k }),
-            12.,
-            MUTED,
-        );
-    }
-    let mid = pos2(r.center().x, axis + dir * 31.);
-    s.text(
-        mid,
-        Align2::CENTER_CENTER,
-        if reverse {
-            "φрев, рад"
-        } else {
-            "φ₁, рад"
-        },
-        14.,
-        INK,
-    );
-    s.arrow(
-        mid + vec2(dir * 37., 0.),
-        mid + vec2(dir * 64., 0.),
-        Stroke::new(1.05, INK),
-    );
-}
-
-pub(super) fn plots(s: &mut Sheet, c: Cycle, q: Option<f64>, full: bool) -> Rect {
-    let span = end(c, full);
-    let r = Rect::from_min_max(s.rect.min + vec2(61., 30.), s.rect.max - vec2(25., 44.));
-    let x = |a: f64| r.left() + r.width() * (a / span) as f32;
-    phase_marks(s, r, c, x, span);
-    let samples = c.samples(1440);
-    let curves = [("a", "qB", RED), ("v", "qB", GREEN), ("S", "B", BLUE)];
-    let height = r.height() / 3.;
-    for (id, (name, index, color)) in curves.into_iter().enumerate() {
-        let value = |m: Motion| [m.a, m.v, m.s][id];
-        let max = samples
-            .iter()
-            .map(|(_, m)| value(*m).abs())
-            .fold(1e-12, f64::max);
-        let top = r.top() + id as f32 * height;
-        let zero = if id < 2 {
-            top + height * 0.55
-        } else {
-            r.bottom()
-        };
-        let scale = (if id < 2 {
-            height * 0.355
-        } else {
-            height * 0.76
-        }) / max as f32;
-        let y = |v: f64| zero - v as f32 * scale;
-        let axis = Stroke::new(1.05, MUTED);
-        let origin = pos2(r.left(), zero);
-        axis_label(
-            s,
-            pos2(
-                s.rect.left() + 2.,
-                if height < 146. {
-                    zero - if id == 2 { height * 0.19 } else { 0. }
-                } else {
-                    top + 7.
-                },
-            ),
-            name,
-            index,
-            color,
-        );
-        for q in c.stations().skip(1).take_while(|q| *q < c.work()) {
-            let at = x(q);
-            let v = value(c.at(q));
-            s.line(
-                pos2(at, top + 9.),
-                pos2(at, top + height),
-                Stroke::new(0.7, GRID),
-            );
-            s.line(pos2(at, zero), pos2(at, y(v)), Stroke::new(0.85, LIGHT));
-        }
-        for tick in if id == 2 {
-            vec![0., max / 2., max]
-        } else {
-            vec![-max, 0., max]
-        } {
-            let at = pos2(r.left(), y(tick));
-            if tick != 0. {
-                s.line(at, pos2(r.right(), at.y), Stroke::new(0.8, GRID));
-            }
-            s.text(
-                at - vec2(6., 0.),
-                Align2::RIGHT_CENTER,
-                fmt(tick / 1000., 4),
-                12.,
-                MUTED,
-            );
-        }
-        s.arrow(origin, pos2(r.right() + 12., zero), axis);
-        s.arrow(pos2(r.left(), top + height), pos2(r.left(), top + 2.), axis);
-        let mut points = Vec::new();
-        for &(a, m) in &samples {
-            if a > span + 1e-10 {
-                break;
-            }
-            points.push(pos2(x(a), y(value(m))));
-        }
-        s.path(points, Stroke::new(2., color), false);
-        if id == 2 {
-            for a in c.stations() {
-                s.circle(
-                    pos2(x(a), y(c.at(a).s)),
-                    2.35,
-                    Color32::WHITE,
-                    Stroke::new(1.15, BLUE),
-                );
-            }
-        }
-        if let Some(q) = q.filter(|q| *q <= span) {
-            s.dot(pos2(x(q), y(value(c.at(q)))), 3.8, HIGHLIGHT);
-        }
-    }
-    if let Some(q) = q.filter(|q| *q <= span) {
-        s.path(
-            vec![pos2(x(q), r.top()), pos2(x(q), r.bottom())],
-            Stroke::new(1.15, HIGHLIGHT),
-            true,
-        );
-    }
-    radians(s, r, span, false);
-    r
 }
 
 pub(super) fn kinematics(ui: &mut Ui, c: Cycle, degrees: &mut f64, full: bool) {
@@ -319,6 +134,24 @@ pub(super) fn overview(
     }
 }
 
+fn direction(s: &mut Sheet, band: Rect, mid: f32, clockwise: bool, name: &str) {
+    let size = vec2(55., 40.);
+    if band.width() < size.x || band.height() < 2. * size.y {
+        return;
+    }
+    let inside = band.shrink2(0.5 * size);
+    let center = mid.clamp(inside.left(), inside.right());
+    for dx in [0., -18., 18., -36., 36., -54., 54., -72., 72.] {
+        for fraction in [0.25, 0.375, 0.625, 0.75, 0.125, 0.875] {
+            let at = pos2(center + dx, band.top() + fraction * band.height());
+            if inside.contains(at) && s.has_room(Rect::from_center_size(at, size)) {
+                s.rotation_label(at, clockwise, name);
+                return;
+            }
+        }
+    }
+}
+
 pub(super) fn pressure_plot(
     s: &mut Sheet,
     spec: Spec,
@@ -329,14 +162,16 @@ pub(super) fn pressure_plot(
     let c = spec.cycle;
     let span = end(c, full);
     let r = Rect::from_min_max(s.rect.min + vec2(71., 57.), s.rect.max - vec2(71., 51.));
-    let x = |q: f64| r.left() + r.width() * (q / span) as f32;
+    let horizontal = Scale::radians(span, r.width());
+    let x = |q: f64| horizontal.x(r, q);
     let samples = c.samples(1440);
     let limit = spec.limit.to_radians();
     let max = samples
         .iter()
         .map(|(_, m)| sol.layout.pressure(*m).abs())
         .fold(limit, f64::max);
-    let extent = ((max * 1.14) / 0.2).ceil() * 0.2;
+    let vertical = Scale::fit(max * 1.08, (f64::from(r.height()) / 55.).clamp(2., 4.));
+    let extent = vertical.max();
     let y = |v: f64| r.center().y - r.height() * 0.5 * (v / extent) as f32;
     let active_end = if spec.reversible {
         r.right()
@@ -359,16 +194,11 @@ pub(super) fn pressure_plot(
         }
         let a = pos2(r.left(), y(sign * limit));
         s.path(vec![a, pos2(active_end, a.y)], Stroke::new(1.2, RED), true);
-        s.text(
-            a - vec2(5., 0.),
-            Align2::RIGHT_CENTER,
-            if sign > 0. { "[θ]" } else { "−[θ]" },
-            13.,
-            RED,
-        );
+        s.text(a - vec2(5., 0.), Align2::RIGHT_CENTER, "[θ]", 13., RED);
     }
-    for i in -4..=4 {
-        let v = extent * (i as f64 / 4.);
+    let last = vertical.ticks as isize;
+    for i in -last..=last {
+        let v = vertical.step * i as f64;
         let at = pos2(r.left(), y(v));
         let end = pos2(r.right(), y(v));
         s.line(
@@ -379,25 +209,41 @@ pub(super) fn pressure_plot(
                 if i == 0 { MUTED } else { GRID },
             ),
         );
-        if (y(v.abs()) - y(limit)).abs() > 17. {
-            s.text(at - vec2(6., 0.), Align2::RIGHT_CENTER, num(v), 13., MUTED);
+        let label = !spec.reversible || last < 3 || i % 2 == 0 || i.abs() == last;
+        let font = if s.paper { 15. } else { 13. };
+        if label && (i >= 0 || !spec.reversible) && (i == 0 || (y(v.abs()) - y(limit)).abs() > 17.)
+        {
+            s.text(
+                at - vec2(6., 0.),
+                Align2::RIGHT_CENTER,
+                vertical.label(i),
+                font,
+                MUTED,
+            );
         }
-        if spec.reversible {
-            s.text(end + vec2(6., 0.), Align2::LEFT_CENTER, num(-v), 13., MUTED);
+        if spec.reversible && label && i <= 0 {
+            s.text(
+                end + vec2(6., 0.),
+                Align2::LEFT_CENTER,
+                vertical.label(-i),
+                font,
+                MUTED,
+            );
         }
     }
-    for i in 0..=8 {
-        let x = x(span * i as f64 / 8.);
+    for i in 0..=horizontal.ticks {
+        let x = x(horizontal.step * i as f64);
         s.line(
             pos2(x, r.top()),
             pos2(x, r.bottom()),
-            if i == 0 || i == 8 {
+            if i == 0 || i == horizontal.ticks {
                 Stroke::new(1., MUTED)
             } else {
                 Stroke::new(0.85, GRID)
             },
         );
     }
+    let ink = Stroke::new(1.05, INK);
     s.text(
         r.left_top() + vec2(-55., -32.),
         Align2::LEFT_CENTER,
@@ -405,6 +251,9 @@ pub(super) fn pressure_plot(
         14.,
         INK,
     );
+    let side = (r.height() * 0.26).min(60.);
+    let left = r.left_center() - vec2(51., 0.);
+    s.arrow(left, left - vec2(0., side), ink);
     if spec.reversible {
         s.text(
             r.right_top() + vec2(55., -32.),
@@ -413,28 +262,55 @@ pub(super) fn pressure_plot(
             14.,
             INK,
         );
-        radians(s, r, span, true);
+        let right = r.right_center() + vec2(51., 0.);
+        s.arrow(right, right + vec2(0., side), ink);
+        horizontal.draw_axis(s, r, c.work(), c.fall.to_radians(), true);
     }
-    radians(s, r, span, false);
+    let bottom = if spec.reversible && !full {
+        c.rise.to_radians()
+    } else {
+        span
+    };
+    horizontal.draw_axis(s, r, 0., bottom, false);
     let mut path = Vec::new();
-    for (a, m) in samples {
+    for &(a, m) in &samples {
         if a > span + 1e-10 {
             break;
         }
         path.push(pos2(x(a), y(sol.layout.pressure(m))));
     }
     s.path(path, Stroke::new(2.2, INK), false);
-    let peak = pos2(x(sol.peak.0), y(sol.peak.1));
-    s.dot(peak, 4., PURPLE);
-    s.note(
-        peak,
-        vec2(
-            if peak.x > r.center().x { -47. } else { 47. },
-            sol.peak.1.signum() as f32 * 23.,
-        ),
-        format!("{}°", num(sol.peak.1.to_degrees())),
-        PURPLE,
-    );
+    for returning in [false, true] {
+        if returning && !spec.reversible {
+            continue;
+        }
+        let branch = c.moving(&samples, returning);
+        let (peak_q, motion, _) = c.maximum(&branch, |_, m| sol.layout.pressure(m).abs());
+        let peak = pos2(x(peak_q), y(sol.layout.pressure(motion)));
+        s.dot(peak, if s.paper { 3. } else { 3.6 }, PURPLE);
+        let mid = (x(branch[0].0) + x(branch.last().unwrap().0)) * 0.5;
+        let band = Rect::from_min_max(pos2(r.left(), y(limit)), pos2(r.right(), y(-limit)));
+        let clockwise = spec.clockwise != returning;
+        let name = if returning {
+            "ω₁рев"
+        } else {
+            "ω₁осн"
+        };
+        direction(s, band, mid, clockwise, name);
+    }
+    if !s.paper {
+        let peak = pos2(x(sol.peak.0), y(sol.peak.1));
+        s.dot(peak, 4., PURPLE);
+        s.note(
+            peak,
+            vec2(
+                if peak.x > r.center().x { -47. } else { 47. },
+                sol.peak.1.signum() as f32 * 23.,
+            ),
+            format!("{}°", num(sol.peak.1.to_degrees())),
+            PURPLE,
+        );
+    }
     if let Some(q) = q.filter(|q| *q <= span) {
         s.path(
             vec![pos2(x(q), r.top()), pos2(x(q), r.bottom())],
@@ -444,7 +320,7 @@ pub(super) fn pressure_plot(
         s.dot(pos2(x(q), y(sol.layout.pressure(c.at(q)))), 4., HIGHLIGHT);
     }
     s.labels();
-    r
+    horizontal.active(r, span)
 }
 
 pub(super) fn pressure(

@@ -14,20 +14,6 @@ pub struct Spec {
     pub roller: Roller,
 }
 
-impl Default for Spec {
-    fn default() -> Self {
-        Self {
-            cycle: Cycle::default(),
-            follower: Follower::Rocker { arm: 100. },
-            clockwise: false,
-            reversible: true,
-            limit: 35.,
-            manual: None,
-            roller: Roller::Bearing,
-        }
-    }
-}
-
 impl Spec {
     pub fn sign(self) -> f64 {
         if self.clockwise { -1. } else { 1. }
@@ -37,7 +23,7 @@ impl Spec {
         self.reversible || q <= self.cycle.rise.to_radians()
     }
 
-    fn validate(self) -> Result<(), &'static str> {
+    pub fn validate(self) -> Result<(), &'static str> {
         self.cycle.validate()?;
         if !(0.1..=89.9).contains(&self.limit) {
             return Err("Допустимый угол давления должен быть от 0,1° до 89,9°.");

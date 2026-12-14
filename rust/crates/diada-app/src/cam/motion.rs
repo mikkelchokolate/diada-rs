@@ -1,6 +1,6 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Shape {
     Trapezoid,
     Rectangle,
@@ -56,8 +56,8 @@ pub struct Law {
 impl Default for Law {
     fn default() -> Self {
         Self {
-            shape: Shape::Trapezoid,
-            ratio: 4. / 3.,
+            shape: Shape::Rectangle,
+            ratio: 1.,
             split: 0.5,
             coast: 0.,
         }
@@ -155,7 +155,7 @@ impl Law {
         }
     }
 
-    fn validate(self) -> Result<(), &'static str> {
+    pub fn validate(self) -> Result<(), &'static str> {
         if self.shape == Shape::Uniform {
             return Ok(());
         }
@@ -180,20 +180,6 @@ pub struct Cycle {
     pub fall: f64,
     pub up: Law,
     pub down: Law,
-}
-
-impl Default for Cycle {
-    fn default() -> Self {
-        Self {
-            lift: 32.,
-            rpm: 450.,
-            rise: 77.5,
-            dwell: 0.,
-            fall: 77.5,
-            up: Law::default(),
-            down: Law::default(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

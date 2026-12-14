@@ -2,6 +2,26 @@ use super::*;
 use egui::{FontId, Painter, Pos2, Rect, Vec2};
 use std::fmt::Write;
 
+pub(super) fn graduation(minimum: f64) -> f64 {
+    let decade = 10_f64.powf(minimum.log10().floor());
+    [1., 2., 5., 10.]
+        .into_iter()
+        .map(|n| n * decade)
+        .find(|&v| v >= minimum * (1. - 1e-10))
+        .unwrap_or(decade * 10.)
+}
+
+pub(super) fn tick_label(step: f64, tick: isize) -> String {
+    if tick == 0 {
+        return "0".into();
+    }
+    let v = tick as f64 * step;
+    if step < 1e-5 || v.abs() >= 1e5 {
+        return format!("{v:.1e}").replace('.', ",");
+    }
+    fmt(v, (-step.log10() - 1e-10).ceil().max(0.) as usize)
+}
+
 pub struct Scale {
     pub origin: Pos2,
     pub k: f32,
@@ -18,7 +38,7 @@ impl Scale {
         if let Some(max) = max_k {
             k = k.min(max);
             let ten = 10_f32.powf((k / 3.).log10().floor());
-            k = [5., 4., 2., 1.]
+            k = [8., 6., 5., 4., 2.5, 2., 1.5, 1.]
                 .into_iter()
                 .map(|n| 3. * n * ten)
                 .find(|n| *n <= k + 1e-5)
@@ -42,7 +62,15 @@ pub struct Sheet {
     pub paper: bool,
     reserved: Vec<Rect>,
     edges: Vec<[Pos2; 2]>,
-    notes: Vec<(Pos2, Vec2, String, Color32)>,
+    notes: Vec<Note>,
+}
+
+struct Note {
+    at: Pos2,
+    offset: Vec2,
+    text: String,
+    color: Color32,
+    shelf: bool,
 }
 
 fn crosses(r: Rect, a: Pos2, b: Pos2) -> bool {
@@ -171,6 +199,55 @@ impl Sheet {
         );
     }
 
+    pub fn arc_dimension(
+        &mut self,
+        o: Pos2,
+        r: f32,
+        start: f64,
+        angle: f64,
+        stroke: Stroke,
+        both: bool,
+    ) {
+        let span = r as f64 * angle.abs();
+        if span < 1. {
+            return;
+        }
+        let t = (7. / span).min(0.35);
+        let point = |f: f64| o + Vec2::angled(-(start + f * angle) as f32) * r;
+        let skip = if both { t * 0.6 } else { 0. };
+        self.arc(
+            o,
+            r,
+            start + skip * angle,
+            angle * (1. - skip - t * 0.6),
+            stroke,
+            false,
+        );
+        if both {
+            self.arrow(point(t), point(0.), stroke);
+        }
+        self.arrow(point(1. - t), point(1.), stroke);
+    }
+
+    pub fn rotation_label(&mut self, at: Pos2, clockwise: bool, label: &str) {
+        let (start, delta) = if clockwise {
+            (2.45, -1.76)
+        } else {
+            (0.69, 1.76)
+        };
+        self.arc_dimension(
+            at + vec2(0., 4.),
+            20.,
+            start,
+            delta,
+            Stroke::new(1.05, INK),
+            false,
+        );
+        self.text(at + vec2(0., 4.), Align2::CENTER_CENTER, label, 14., INK);
+        self.reserved
+            .push(Rect::from_center_size(at, vec2(43., 33.)));
+    }
+
     pub fn arc(
         &mut self,
         center: Pos2,
@@ -219,25 +296,58 @@ impl Sheet {
     }
 
     pub fn note(&mut self, at: Pos2, offset: Vec2, text: impl ToString, c: Color32) {
-        self.notes.push((at, offset, text.to_string(), c));
+        self.notes.push(Note {
+            at,
+            offset,
+            text: text.to_string(),
+            color: c,
+            shelf: false,
+        });
+    }
+
+    pub fn callout(&mut self, at: Pos2, offset: Vec2, text: &str, color: Color32) {
+        self.notes.push(Note {
+            at,
+            offset,
+            text: text.into(),
+            color,
+            shelf: true,
+        });
     }
 
     pub fn labels(&mut self) {
-        for (at, offset, text, c) in std::mem::take(&mut self.notes) {
-            self.place(at, offset, text, c);
+        for note in std::mem::take(&mut self.notes) {
+            self.place(note);
         }
     }
 
-    fn place(&mut self, at: Pos2, offset: Vec2, text: String, c: Color32) {
+    fn place(&mut self, note: Note) {
+        let Note {
+            at,
+            offset,
+            text,
+            color: c,
+            shelf,
+        } = note;
+        let font = if self.paper { 16. } else { 14. };
         let size = self
             .p
-            .layout_no_wrap(text.clone(), FontId::proportional(14.), c)
+            .layout_no_wrap(text.clone(), FontId::proportional(font), c)
             .size()
-            + vec2(4., 2.);
+            + vec2(5., 3.);
+        let endpoint = |r: Rect| {
+            if !shelf {
+                r.clamp(at)
+            } else if at.x < r.center().x {
+                r.left_bottom()
+            } else {
+                r.right_bottom()
+            }
+        };
         let preferred = at + offset;
         let mut best = None;
         let mut score = f32::INFINITY;
-        for step in 0..=14 {
+        for step in 0..=24 {
             if step as f32 * 6. > score {
                 break;
             }
@@ -255,14 +365,19 @@ impl Sheet {
                     .iter()
                     .filter(|[a, b]| crosses(r, *a, *b))
                     .count();
-                let end = r.clamp(at);
-                let blocked = end.distance(at) > 18.
+                let end = endpoint(r);
+                let blocked = (shelf || end.distance(at) > 18.)
                     && self
                         .reserved
                         .iter()
                         .any(|a| !a.contains(at) && crosses(*a, at, end));
                 let cost = pos.distance(preferred)
                     + collisions as f32 * 48.
+                    + if shelf && (at.x - r.center().x).abs() < size.x * 0.5 + 7. {
+                        78.
+                    } else {
+                        0.
+                    }
                     + if blocked { 95. } else { 0. };
                 if cost < score {
                     score = cost;
@@ -271,11 +386,15 @@ impl Sheet {
             }
         }
         if let Some(r) = best {
-            let end = r.clamp(at);
-            if end.distance(at) > 18. {
-                self.line(at, end, Stroke::new(0.8, MUTED));
+            let end = endpoint(r);
+            if shelf || end.distance(at) > 18. {
+                let pen = Stroke::new(1., MUTED);
+                self.line(at, end, pen);
+                if shelf {
+                    self.line(r.left_bottom(), r.right_bottom(), pen);
+                }
             }
-            self.text(r.center(), Align2::CENTER_CENTER, text, 14., c);
+            self.text(r.center(), Align2::CENTER_CENTER, text, font, c);
         }
     }
 
@@ -295,6 +414,12 @@ impl Sheet {
             .push(Rect::from_two_pos(p - vec2(14., 0.), base + vec2(14., 6.)));
     }
 
+    pub fn has_room(&self, area: Rect) -> bool {
+        self.rect.contains_rect(area)
+            && !self.reserved.iter().any(|r| r.intersects(area))
+            && !self.edges.iter().any(|[a, b]| crosses(area, *a, *b))
+    }
+
     pub fn dimension(&mut self, a: Pos2, b: Pos2, offset: f32, label: &str) {
         let u = (b - a).normalized();
         let n = u.rot90() * offset.signum();
@@ -311,11 +436,7 @@ impl Sheet {
             + vec2(8., 4.);
         let area = Rect::from_center_size(mid, size);
         let half = (size.x / u.x.abs().max(0.001)).min(size.y / u.y.abs().max(0.001)) * 0.5;
-        if p.distance(q) > 2. * half + 28.
-            && self.rect.contains_rect(area)
-            && !self.reserved.iter().any(|r| r.intersects(area))
-            && !self.edges.iter().any(|[a, b]| crosses(area, *a, *b))
-        {
+        if p.distance(q) > 2. * half + 28. && self.has_room(area) {
             self.arrow(mid - u * half, p, s);
             self.arrow(mid + u * half, q, s);
             self.text(mid, Align2::CENTER_CENTER, label, 14., MUTED);

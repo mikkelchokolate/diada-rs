@@ -1,3 +1,4 @@
+use super::condition::spec_75v;
 use super::geometry::*;
 use super::motion::*;
 use super::sizes::*;
@@ -13,7 +14,7 @@ fn close(actual: f64, expected: f64, tolerance: f64) {
 
 #[test]
 fn variant_75v_matches_the_coursework() {
-    let spec = Spec::default();
+    let spec = spec_75v();
     let c = spec.cycle;
     close(c.omega(), 47.12389, 1e-5);
     close(c.work(), 2.70526, 1e-5);
@@ -99,7 +100,7 @@ fn dwell_and_unequal_phases_use_their_own_law_and_scale() {
             shape: Shape::Sine,
             ..Law::default()
         },
-        ..Cycle::default()
+        ..spec_75v().cycle
     };
     assert_eq!(c.phase(122_f64.to_radians()), Phase::Far);
     let at = |q: f64| c.at(q.to_radians());
@@ -128,7 +129,7 @@ fn both_directions_and_followers_maintain_roller_contact() {
             let spec = Spec {
                 follower,
                 clockwise,
-                ..Spec::default()
+                ..spec_75v()
             };
             let c = spec.cycle;
             let sol = calculate(spec).unwrap();
@@ -206,7 +207,7 @@ fn lecture_pressure(spec: Spec, axis: Point, m: Motion) -> f64 {
 
 #[test]
 fn the_two_families_of_rays_follow_the_limiting_positions() {
-    let spec = Spec::default();
+    let spec = spec_75v();
     let sol = calculate(spec).unwrap();
     let [a, b] = sol.region.borders;
     for (line, side, percent) in [
@@ -267,14 +268,14 @@ fn diagram_intersections_and_pressure_match_lecture_equations_in_160_cases() {
                             coast: 0.,
                             ratio: 0.67,
                         },
-                        ..Cycle::default()
+                        ..spec_75v().cycle
                     };
                     let spec = Spec {
                         cycle: c,
                         follower,
                         clockwise,
                         reversible,
-                        ..Spec::default()
+                        ..spec_75v()
                     };
                     let sol = calculate(spec).unwrap_or_else(|e| panic!("{spec:?} {e}"));
                     assert_eq!(sol.directions.is_some(), reversible);
@@ -333,10 +334,10 @@ fn roller_selection_rechecks_pressure_after_increasing_the_pitch_radius() {
         cycle: Cycle {
             rise: 120.,
             fall: 35.,
-            ..Cycle::default()
+            ..spec_75v().cycle
         },
         reversible: false,
-        ..Spec::default()
+        ..spec_75v()
     };
     let selected = calculate(spec).unwrap();
     assert!(selected.first_radius < selected.layout.r0);
@@ -356,7 +357,7 @@ fn roller_selection_rechecks_pressure_after_increasing_the_pitch_radius() {
 
 #[test]
 fn hard_impacts_keep_the_two_limits_and_block_an_ambiguous_contact_normal() {
-    let mut spec = Spec::default();
+    let mut spec = spec_75v();
     spec.cycle.down.shape = Shape::Uniform;
     spec.cycle.dwell = 30.;
     let c = spec.cycle;
@@ -383,7 +384,7 @@ fn stations_include_both_sides_of_a_long_dwell_and_a_short_return() {
         rise: 103.5,
         dwell: 212.05,
         fall: 3.75,
-        ..Cycle::default()
+        ..spec_75v().cycle
     };
     let angles = c.stations().collect::<Vec<_>>();
     assert_eq!(angles.len(), 14);
@@ -391,12 +392,12 @@ fn stations_include_both_sides_of_a_long_dwell_and_a_short_return() {
         close(angles[index].to_degrees(), degrees, 1e-10);
     }
     assert!(angles.windows(2).all(|pair| pair[0] < pair[1]));
-    assert_eq!(Cycle::default().stations().count(), 13);
+    assert_eq!(spec_75v().cycle.stations().count(), 13);
 }
 
 #[test]
 fn switching_laws_does_not_depend_on_hidden_fields() {
-    let mut spec = Spec::default();
+    let mut spec = spec_75v();
     spec.cycle.up.ratio = 0.;
     assert!(calculate(spec).is_err());
     spec.cycle.up.shape = Shape::Sine;
@@ -412,7 +413,7 @@ fn switching_laws_does_not_depend_on_hidden_fields() {
 
 #[test]
 fn the_rounded_axis_intersects_the_region_between_two_pressure_limits() {
-    let spec = Spec::default();
+    let spec = spec_75v();
     let sol = calculate(spec).unwrap();
     let hi = sol.r_upper.unwrap();
     close(hi, 82.877465, 1e-5);

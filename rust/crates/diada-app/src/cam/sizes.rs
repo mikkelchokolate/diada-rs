@@ -29,8 +29,9 @@ pub fn ra40(start: f64) -> impl Iterator<Item = f64> {
         .filter(move |x| *x + 1e-9 >= start)
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum Roller {
+    #[default]
     Bearing,
     Ra40,
     Manual(f64),
